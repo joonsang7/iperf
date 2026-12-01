@@ -192,6 +192,10 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            "                            Client and server send and receive data.\n"
                            /* --max-loss 도움말 (TODO: 속도 탐색 기능 완성 후 합격 기준 설명 추가 예정) */
                            "  --max-loss #              UDP only: maximum acceptable packet loss (%%).\n"
+                           /* --search, --max-bitrate 도움말 */
+                           "  --search                  UDP only: search for the highest bitrate that meets\n"
+                           "                            --max-loss (requires --max-loss and --max-bitrate)\n"
+                           "  --max-bitrate #[KMG]      upper limit of the bitrate search (used with --search)\n"
                            "  -w, --window    #[KMG]    set send/receive socket buffer sizes\n"
                            "                            (indirectly sets TCP window size)\n"
 
