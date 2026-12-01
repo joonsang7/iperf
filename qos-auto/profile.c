@@ -114,6 +114,53 @@ static const cJSON *get_stages(const cJSON *j)
     if (!schema || strcmp(schema,"iperf-qos-profile-v1")) die("invalid profile type");
     return array_of(j,"stages",STAGES);
 }
+static void plot_rtt(const Plan *plan, const double before[STAGES],
+                     const double after[STAGES])
+{
+    enum { rows = 12, spacing = 12, width = (STAGES - 1) * spacing + 1 };
+    char chart[rows + 1][width + 1];
+    double top = 1;
+    for (int i = 0; i < STAGES; ++i)
+        top = fmax(top, fmax(before[i], after[i]));
+    top = ceil(top);
+    if (plan->rtt_limit <= 2 * top)
+        top = fmax(top, plan->rtt_limit);
+
+    for (int row = 0; row <= rows; ++row) {
+        memset(chart[row], ' ', width);
+        chart[row][width] = '\0';
+    }
+    if (plan->rtt_limit <= top)
+        memset(chart[rows - lround(plan->rtt_limit * rows / top)], '-', width);
+    const double *series[] = {before, after};
+    const char marks[] = {'B', 'A'};
+    for (int s = 0; s < 2; ++s) {
+        for (int i = 0; i < STAGES; ++i) {
+            double value = series[s][i];
+            if (!isfinite(value)) continue;
+            int steps = i + 1 < STAGES && isfinite(series[s][i + 1]) ? spacing : 1;
+            for (int step = 0; step < steps; ++step) {
+                double point = value;
+                if (step)
+                    point += (series[s][i + 1] - value) * step / spacing;
+                int row = rows - lround(point * rows / top);
+                char *cell = &chart[row][i * spacing + step];
+                *cell = *cell == marks[0] ? '*' : marks[s];
+            }
+        }
+    }
+    printf("\nRTT p95 (ms) | B=before  A=after  *=overlap\n");
+    if (plan->rtt_limit <= top)
+        printf("-=limit (%.3f ms)\n", plan->rtt_limit);
+    else
+        printf("RTT limit %.3f ms (above chart range)\n", plan->rtt_limit);
+    for (int row = 0; row <= rows; ++row)
+        printf("%7.2f |%s\n", top * (rows - row) / rows, chart[row]);
+    printf("         ");
+    for (int i = 0; i < STAGES; ++i)
+        printf("%-12.4f", plan->rate[i] / 1e6);
+    puts("\n          Target send rate (Mbps). Gaps indicate excluded stages.");
+}
 void compare(const char *before, const char *after)
 {
     cJSON *a = read_json(before), *b = read_json(after);
@@ -123,7 +170,9 @@ void compare(const char *before, const char *after)
     const cJSON *sa = get_stages(a), *sb = get_stages(b);
     uint64_t best_before = 0, best_after = 0;
     int comparable = 0;
+    double before_rtt[STAGES], after_rtt[STAGES];
     for (int i = 0; i < STAGES; i++) {
+        before_rtt[i] = after_rtt[i] = NAN;
         uint64_t rate = p.rate[i];
         Stats x = summarize(cJSON_GetArrayItem(sa,i),rate);
         Stats y = summarize(cJSON_GetArrayItem(sb,i),rate);
@@ -136,6 +185,8 @@ void compare(const char *before, const char *after)
             puts("  Excluded: actual loads differ or insufficient RTT data.");
             continue;
         }
+        before_rtt[i] = x.p95;
+        after_rtt[i] = y.p95;
         printf("  RTT p95 change (after - before): %+.3f ms\n",y.p95-x.p95);
         if (!rate) continue;
         comparable++;
@@ -150,5 +201,8 @@ void compare(const char *before, const char *after)
     if (best_before && best_after)
         printf("Highest joint PASS change: %+.4f Mbps\n",
                ((double)best_after-(double)best_before)/1e6);
+    /* 나중에 사용할 시각화 명령은 이 자리에 추가.
+     * before와 after는 각각 변경 전과 변경 후 측정 결과 JSON 파일 경로. */
+    plot_rtt(&p, before_rtt, after_rtt); /* 임시 터미널 그래프 */
     cJSON_Delete(a); cJSON_Delete(b);
 }
