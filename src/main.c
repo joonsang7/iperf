@@ -42,6 +42,7 @@
 
 #include "iperf.h"
 #include "iperf_api.h"
+#include "iperf_search.h"
 #include "iperf_util.h"
 #include "iperf_locale.h"
 #include "net.h"
@@ -198,7 +199,11 @@ run(struct iperf_test *test)
 		i_errno = IEPIDFILE;
 		iperf_errexit(test, "error - %s", iperf_strerror(i_errno));
 	    }
-	    if (iperf_run_client(test) < 0)
+	    /* --search이면 시험 1회 대신 속도 탐색(시험 여러 번)을 실행 */
+	    if (test->search) {
+		if (iperf_search_run(test) < 0)
+		    iperf_errexit(test, "error - %s", iperf_strerror(i_errno));
+	    } else if (iperf_run_client(test) < 0)
 		iperf_errexit(test, "error - %s", iperf_strerror(i_errno));
 	    iperf_delete_pidfile(test);
             break;
