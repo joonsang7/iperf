@@ -1,0 +1,314 @@
+# CLAUDE.md — iperf3 기능 확장 프로젝트 (joonsang7/iperf)
+
+이 파일은 Claude Code가 이 저장소에서 작업할 때 먼저 읽는 **팀 공용** 프로젝트 안내서다 (git으로 공유, 수정은 PR로).
+개인 설정·메모는 각자 `CLAUDE.local.md`에 둔다 (`.gitignore` 대상, Claude Code가 이 파일 뒤에 이어서 읽음).
+작성: 2026-11-27, 갱신: 2026-12-01 (1차 회의·옵션 설계 결정 반영), 기준 소스: esnet/iperf master 3.22+ (커밋 1983984, 2026-11-19).
+줄 번호는 참고용이다. 버전에 따라 어긋나므로 항상 `grep -n`으로 실제 위치를 확인할 것.
+
+---
+
+## 1. 프로젝트 개요
+
+- 수업: 홍익대 소프트웨어융합학과 오픈소스소프트웨어 기말 프로젝트 (2인 팀: 이준상, 이주형)
+- 과제 조건: C/Linux 시스템 프로그램 오픈소스에 기능을 기여. 평가 기준은 난이도, 인기, 기여도(코드 줄 수)
+- 저장소: `joonsang7/iperf` (esnet/iperf의 fork). 원격 `origin` = joonsang7/iperf, `upstream` = esnet/iperf
+- 개발 환경: AWS EC2 Ubuntu, 레포 경로 `~/iperf`. VS Code Remote SSH 또는 터미널 SSH로 접속
+- 주제 한 줄: iperf3가 "얼마나 빠른가"뿐 아니라 "실시간 서비스를 얼마까지 안정적으로 돌릴 수 있는가"에 답하게 만든다
+
+### 교수님 피드백 (2026-11-10) — 설계 판단의 기준
+- "부하 중 지연 측정은 이미 있는 기능 아니냐", "CSV는 리다이렉션이면 되지 않냐", "AI로 금방 할 규모 같다"
+- 그래서 **iperf를 여러 번 호출하는 래퍼/스크립트 방식은 피한다.** 핵심 기여는 iperf 내부 수정:
+  하나의 시험(연결) 안에서 전송 중에 서버→클라이언트 중간 보고를 받고 속도를 바꾸는 것
+
+### 기능 1 정의 (1차 회의 2026-11-19 확정)
+**허용 손실률(+지연 기준)을 만족하는 최적의 UDP 전송 속도를 자동으로 찾는다.**
+- 입력: 허용 손실률, 시험 속도 상한 (+이후 지연 기준)
+- 동작(회의안): 여러 목표 속도를 각각 3회 측정, 합격·불합격이 갈리는 구간은 중간 속도도 시험 (RFC 2544 처리량 시험 절차와 같음)
+- 결과: 합격 후보 중 실제 수신 처리량 중앙값이 가장 큰 후보를 골라, 목표 송신률과 실제 수신 처리량을 함께 출력
+- 역할: 이준상 — 누구든 쉽게 쓰는 명령어 옵션 (상한·지연 기준 옵션 포함) / 이주형 — (팀원이 채울 것)
+- **UDP 1번 기능을 먼저 완성**하고 TCP 확장은 이후 (탐색 로직을 TCP가 재사용하므로)
+
+### 옵션 세트 (2026-12-01 확정)
+```bash
+./src/iperf3 -c 서버 -u --search --max-loss 1 --max-bitrate 100M
+```
+| 옵션 | 뜻 | 값 | 상태 |
+|---|---|---|---|
+| `--search` | 탐색 모드 켜기 (명시적 스위치) | 없음 | 다음 작업 |
+| `--max-loss #` | 합격 기준: 허용 손실률 (%) | 0~100, 소수 가능 | **완료** |
+| `--max-bitrate #[KMG]` | 탐색 범위: 시험할 최대 속도 (상한) | `-b`와 같은 형식 (`unit_atof_rate`) | 다음 작업 |
+| `--max-rtt #` | 합격 기준: 허용 지연 RTT p95 (ms) | | 이후 |
+- 상한은 `-b` 재사용이 아니라 **새 옵션**: `-b`("이 속도로 보내라")의 뜻을 바꾸지 않고, 기존 사용자에게 영향 없음
+- 이름 규칙: 소문자+하이픈, 속도는 iperf3 용어인 `bitrate`, 기준은 `max-` 접두어. iperf3 기존 긴 옵션과 겹치지 않음을 확인함
+- 손실률 실무 기준: 보통 0.1~1%. 10%는 실사용 기준으로는 느슨함(시연용)
+
+### 옵션 조합 규칙 (모든 옵션을 읽은 뒤 검사)
+| 상황 | 처리 |
+|---|---|
+| `--search`인데 `-u` 없음 | 오류 |
+| `--search`인데 `--max-loss` 또는 `--max-bitrate` 없음 | 오류 (필수) |
+| `--max-loss`/`--max-bitrate`만 있고 `--search` 없음 | 오류 ("requires --search") — 현재 `--max-loss`는 UDP 검사만 있으므로 이 검사로 교체·보강 |
+| `--max-loss` 범위 밖 / 숫자 아님 | 오류 (구현됨) |
+| 서버(`-s`)에서 사용 | 오류 (client_flag, 구현됨) |
+| `--search`와 `-b` 동시 사용 | **미정** (오류 vs `-b` 무시) — 팀 결정 후 진행 |
+| 옵션 미사용 | 원래 iperf3와 완전히 동일 |
+
+### 기능 2·3 (팀원·이후)
+| 기능 | 내용 |
+|---|---|
+| 2 | 부하 단계별 응답 지연 분석 (별도 UDP 프로브 RTT, TCP·UDP 공통) |
+| 3 | 같은 조건 설정 변경 전후 비교 (여유 시) |
+
+### 실험으로 확인한 사실 (설계 근거)
+- `tc netem rate 50mbit`(기본 큐 limit 1000)에서 UDP 80M 송신 → **손실 0%, 마지막 패킷 약 3초 지연**. 손실만 보는 탐색은 틀린 답을 낸다 → RTT 기준 필요
+- 같은 조건에서 `limit 50`이면 60M 손실 12%, 80M 손실 34%
+- TCP 최대 부하 중 ping RTT 0.08 ms → 약 450 ms, iperf3 출력은 49.8 Mbit/s·Retr 0으로 "정상"처럼 보임
+
+---
+
+## 2. 작업 규칙 (반드시 지킬 것)
+
+### Git
+- `master`는 보호됨: **PR + 승인 1명 필수**. master에 직접 커밋/푸시하지 말 것
+- 기능별 브랜치 사용 (예: `feature/max-loss`, `feature/search`, 문서는 `docs/...`). master를 `git pull`한 뒤 새 브랜치에서 시작
+- PR의 base repository는 반드시 **`joonsang7/iperf`** (기본값이 esnet/iperf로 잡힐 수 있음. 원본으로 보내지 말 것)
+- `git add -A` / `git add .` 금지. 바꾼 소스 파일만 지정해서 add (빌드 산출물 혼입 방지)
+- 커밋 메시지는 **한국어**, 옵션 이름 등 식별자는 영어 그대로. 예: `--max-loss 옵션 추가 (파싱, 값 검사, 서버 전달)`
+- 단계마다 작게 커밋
+
+### 코드
+- 새 옵션을 **안 쓰면 원래 iperf3와 완전히 동일하게 동작**해야 한다 (출력 형식 포함)
+- 확인용 `printf("[debug] ...")`는 커밋 전에 반드시 제거 (`-J` JSON 출력이 깨짐)
+- `struct iperf_test`에 필드를 추가하면 **`iperf_defaults()`와 `iperf_reset_test()` 두 곳 모두 초기화**
+  (서버는 프로세스가 계속 살아 있고 `test`를 재사용하므로 reset을 빠뜨리면 이전 클라이언트 값이 남음)
+- 클라이언트 값을 서버가 알아야 하면 `send_parameters()` / `get_parameters()`에 **같은 key**로 추가
+- 옵션 간 조합 검사는 `switch` 안이 아니라 **모든 옵션을 읽은 뒤**에 한다 (옵션 순서 무관하게 동작)
+- 오류 처리 관례: `i_errno = IE...; return -1;` → main()이 `iperf_strerror()`로 문구 출력
+- 리눅스(EC2)에서 빌드·시험한다. `tc netem`, `TCP_INFO` 상세 항목 등 리눅스 전용 기능에 의존
+
+### 주석 스타일 (팀원도 소프트웨어 전공)
+- 한국어로 쓰되 **기술 용어는 정확한 용어**를 쓴다: return, NULL, pointer, JSON 객체, struct, thread 등 (영어 그대로도 OK)
+- "무엇"보다 "왜"를 쓴다. 짧게
+- 여러 항목 설명은 `이름 : 설명` 형태로 `:` 위치를 공백으로 세로 정렬
+- 원본 iperf 주석은 영어이므로, upstream PR용 코드는 영어로 바꿀 수 있게 간결히
+- 예:
+```c
+        /*
+         *   클라이언트가 보낸 --max-loss 값을 서버 설정에 저장한다.
+         *   j                             : 클라이언트에게 받은 JSON 객체 (cJSON *)
+         *   iperf_cJSON_GetObjectItemType : key·type이 맞는 항목의 포인터를 return, 없으면 NULL
+         *   j_p->valuedouble              : 찾은 항목의 double 값
+         *   max_loss 항목이 없으면(클라이언트가 옵션 안 씀) 기본값 -1(꺼짐) 유지.
+         *   key "max_loss"는 클라이언트 측(send_parameters)과 같아야 한다.
+         */
+```
+
+### 설명 스타일 (공통)
+- 결론 먼저, 짧게. 추측과 확인한 사실을 구분
+- 명령은 어디서 실행하는지(EC2 터미널 / 로컬 터미널 / GitHub 웹) 명시
+- 개인별 설명 선호는 각자 `CLAUDE.local.md`에
+
+---
+
+## 3. 빌드·실행·시험
+
+```bash
+cd ~/iperf
+make                                      # 빌드 (최초 1회는 ./configure)
+./src/iperf3 -s                           # 탭 1: 서버 (직접 빌드한 버전은 반드시 ./src/ 붙임)
+./src/iperf3 -c 127.0.0.1 -u -b 10M -t 2  # 탭 2: 클라이언트
+./src/iperf3 -c 127.0.0.1 -u -b 10M -t 1 --max-loss 1 -d   # -d: 상태 전이와 파라미터 JSON 출력
+```
+- 그냥 `iperf3`는 시스템 버전(/usr/bin)이라 수정 사항이 반영되지 않음
+- 서버에는 `-u` 같은 클라이언트 옵션을 붙이지 않음 (클라이언트가 파라미터로 알려줌)
+
+### tc로 병목 만들기 (루프백, SSH에 영향 없음)
+```bash
+sudo tc qdisc add dev lo root netem rate 50mbit            # 큰 큐 (지연으로 나타남)
+sudo tc qdisc change dev lo root netem rate 50mbit limit 50 # 작은 큐 (손실로 나타남)
+sudo tc qdisc del dev lo root                               # 반드시 해제
+```
+- 지연 관찰: 다른 탭에서 `ping -i 0.2 127.0.0.1`
+
+### 유의 사항
+- EC2 디스크가 작다(약 6.6 GB, 86% 사용 이력). 빌드 전 `df -h /` 확인. `doxygen-out/`은 .gitignore 대상
+- `Doxyfile`이 레포에 있음 (`doxygen Doxyfile` → `doxygen-out/html`)
+
+---
+
+## 4. 완료한 작업: `--max-loss` 옵션 추가 (1~4단계, 이준상)
+
+브랜치 `feature/max-loss` (PR로 master에 merge 예정), 커밋 메시지 `--max-loss 옵션 추가 (파싱, 값 검사, 서버 전달)`.
+`git diff --stat`: 5 files, +84 lines (주석 제외 코드 약 30줄), 삭제 0줄.
+**동작(속도 탐색)은 아직 없음.** 값을 읽고, 검사하고, 서버까지 전달만 한다.
+변경 내용 확인: `git show feature/max-loss` 또는 `git log -p master..feature/max-loss`
+
+| 파일 | 추가 내용 |
+|---|---|
+| `src/iperf_api.h` | `#define OPT_MAX_LOSS 36` (OPT_GSRO 35 다음), 오류 번호 `IEMAXLOSS = 41` (IEBADDSCP 40 다음) |
+| `src/iperf_error.c` | `case IEMAXLOSS:` 문구 "--max-loss must be between 0 and 100 and requires UDP (-u)" |
+| `src/iperf.h` | `struct iperf_test`에 `double max_loss;` (bidirectional 다음, 음수 = 꺼짐) |
+| `src/iperf_api.c` | `iperf_defaults()`: `testp->max_loss = -1;` / `iperf_reset_test()`: `test->max_loss = -1;` |
+| `src/iperf_api.c` | `longopts`: `{"max-loss", required_argument, NULL, OPT_MAX_LOSS}` |
+| `src/iperf_api.c` | `case OPT_MAX_LOSS:` strtod로 변환, 0~100 검사, `test->max_loss` 저장, `client_flag = 1` |
+| `src/iperf_api.c` | 파싱 후 검사(`if (!rate_flag)` 다음): `max_loss >= 0 && protocol->id != Pudp` → IEMAXLOSS |
+| `src/iperf_api.c` | `send_parameters()`: `max_loss >= 0`이면 `cJSON_AddNumberToObject(j, "max_loss", ...)` |
+| `src/iperf_api.c` | `get_parameters()`: `"max_loss"` cJSON_Number가 있으면 `test->max_loss`에 저장 |
+| `src/iperf_locale.c` | 도움말 1줄 `--max-loss #  UDP only: maximum acceptable packet loss (%%).` + `/* TODO: 속도 탐색 완성 후 합격 기준 설명 추가 */` |
+
+### 검증 완료 항목
+- `--help`에 표시
+- TCP에서 사용 / 범위 밖(150) / 숫자 아님(abc) → IEMAXLOSS 오류
+- 서버(`-s`)에서 사용 → "client only" 오류
+- `--max-loss 1 -u` (옵션 순서 반대)도 정상
+- 서버가 값을 받음, 다음 시험에서 -1로 초기화됨
+- 옵션 미사용 시 기존 동작 동일
+
+---
+
+## 5. 코드 지도 (옵션·제어 흐름 관련)
+
+| 역할 | 위치 (참고 줄) |
+|---|---|
+| 프로그램 시작, 서버 무한 루프 + `iperf_reset_test()` | `main.c` 112~124, 169~185 |
+| 프로토콜 함수 묶음 등록, 기본 TCP | `iperf_defaults()` `iperf_api.c` 3434, UDP 등록 3522~3536 |
+| 옵션 파싱 (`longopts`, `getopt_long`, switch) | `iperf_parse_arguments()` `iperf_api.c` 1102~ |
+| 프로토콜 선택 | `set_protocol()` `iperf_api.c` 898 |
+| 파라미터 교환 | `send_parameters()` 2426 / `get_parameters()` 2544 |
+| 상태 값 정의 | `iperf_api.h` 112~129 (TEST_START 1 ~ IPERF_DONE 16, ACCESS_DENIED -1, SERVER_ERROR -2) |
+| 상태 송신 | `iperf_set_send_state()` `iperf_api.c` 2064 — **자기 test->state도 바꿈 (주의)** |
+| 클라이언트 제어 메시지 처리 | `iperf_handle_message_client()` `iperf_client_api.c` 322, select 처리 743 |
+| 서버 제어 메시지 처리 | `iperf_handle_message_server()` `iperf_server_api.c` 239, select 처리 773 |
+| 상태+추가 데이터 선례 | 클라이언트의 `SERVER_ERROR` 처리: 상태 1바이트 뒤 `Nread`로 int32 두 개 (`iperf_client_api.c` 약 412~417) |
+| 스트림 송수신 함수 포인터 | `sp->snd = test->protocol->send` `iperf_api.c` 5053 |
+| 송신 스레드 루프 | `iperf_send_mt()` 2192, `sp->snd(sp)` 2233 |
+| 속도 제한 | `iperf_check_throttle()` `iperf_api.c` 2077 |
+| UDP 손실 집계 | `iperf_udp_recv()`의 `sp->cnt_error` `iperf_udp.c` 182 |
+| 1초 구간 손실 계산 | `iperf_stats_callback()` `iperf_api.c` 3893, `interval_cnt_error`, `interval_packet_count` 3964~3970 |
+| 스트림 스레드 생성 | `pthread_create` `iperf_client_api.c` 765, `iperf_server_api.c` 971 |
+
+---
+
+## 6. 앞으로 할 작업
+
+각 단계는 "완료 기준"을 만족하면 커밋. 단계 시작 전에 관련 코드를 실제로 읽고 줄 번호를 확인할 것.
+
+**순서 (2026-12-01 결정)**: 회의안(반복 측정)을 iperf3 안에서 먼저 완성 → 확실한 결과물 확보 → 그다음 한 연결 안에서 탐색하도록 개선.
+아래 A~D가 먼저, 그 뒤의 "개선 단계"(기존 2~3단계 설계 메모)가 나중이다.
+
+### A. `--search`, `--max-bitrate` 옵션 추가
+- `--max-loss` 때와 같은 경로: `iperf_api.h` OPT 번호(37, 38 — 실제 마지막 번호 확인), `iperf.h` 필드(`int search;`, `iperf_size_t max_bitrate;` 등), `iperf_defaults()`·`iperf_reset_test()` 초기화, `longopts`, `case`, 도움말
+- `--max-bitrate` 값은 `unit_atof_rate(optarg)`로 변환 (`case 'b'` 참고)
+- 위 "옵션 조합 규칙" 표의 검사를 파싱 후에 구현. 오류 번호는 필요 시 추가 (IEMAXLOSS 다음 번호)
+- 서버 전달 필요 여부 판단: 반복 측정 방식에서는 서버가 탐색을 몰라도 됨 (각 시험이 일반 UDP 시험) → 우선 클라이언트 전용
+- 완료 기준: `--help` 표시, 조합 규칙 표의 모든 오류 케이스 확인, 옵션 미사용 시 동작 동일
+
+### B. 반복 측정 탐색 (회의안, RFC 2544 절차) — iperf3 내부 구현
+- 클라이언트에서 `--search`이면 일반 시험 1회 대신 **시험을 여러 번 연속 실행**: 목표 속도 설정 → 시험 → receiver 손실률 확인 → 다음 속도 결정
+- 후보: 상한의 25·50·75·100%를 각 3회 → 합격·불합격이 갈리는 인접 구간의 중간 속도 3회 → (첫 후보 실패 시 그 절반)
+- 합격: 3회 모두 receiver 손실 ≤ `--max-loss`. 실제 송신률이 목표의 ±5% 밖이면 판정 보류
+- 선택: 합격 후보 중 수신 처리량 중앙값 최대
+- 구현 위치 후보: `main.c`의 `run()` 클라이언트 경로 또는 `iperf_client_api.c`에서 `iperf_run_client()`를 루프로 호출하고 사이에 test 상태 초기화. 서버는 이미 연속 시험을 처리하므로(`iperf_reset_test` 루프) 서버 수정 불필요할 가능성 큼 — 확인할 것
+- 시험 후 클라이언트가 서버의 손실 결과를 어디서 읽는지 확인 (`get_results()`가 서버 결과를 스트림 구조체에 반영하는 필드). 시험 사이 상태 초기화 누락 주의
+- 참고 프로토타입: `qos-lab/scan.c` (libiperf 바깥 호출 버전, 같은 알고리즘. 저장소 밖 이준상 보유 — 없으면 요청)
+- 출력 예:
+```
+target 25.0 Mbit/s  1/3  sent 25.0  received 25.0  loss 0.00%
+...
+  PASS  median received 24.98 Mbit/s
+Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
+```
+- 완료 기준: `tc ... rate 50mbit limit 50`에서 약 50M 근처 선택, 같은 조건 3회 결과 비슷, `-J` 출력에도 결과 포함
+- 도움말 TODO 3줄(합격 기준 설명) 이 단계에서 추가
+
+### C. `--max-rtt` 지연 기준
+- 별도 UDP 프로브로 RTT p95 측정(qos-lab `probe.c` 참고, 서버 echo 필요 → 서버 수정·포트 설계 결정 필요). 기능 2와 프로브 공유
+- 판정: 손실 또는 RTT p95 중 하나라도 초과 시 FAIL, 이유 표시
+- 완료 기준: 큰 큐(`tc rate 50mbit`, limit 기본)에서 손실 0%여도 RTT 기준으로 50M 근처 선택 (지난 실험: 80M 손실 0%, 3초 지연)
+
+### D. 검증·정리
+- 조건별 결과 표(병목 20/50/100 Mbit × 큐 크게/작게), Doxygen 주석, PR(한국어)
+
+---
+
+### 개선 단계 (B·C 완료 후): 한 연결 안에서 탐색
+아래 2~5단계 설계 메모는 "시험을 새로 시작하지 않고 전송 중에 속도를 바꾸는" 개선판을 위한 것이다. 탐색 시간 단축과 교수님 지적(스크립트로 되지 않냐) 대응이 목적. B의 반복 측정 결과와 소요 시간을 비교해 발표 근거로 쓴다.
+
+### 2단계. 서버 → 클라이언트 1초 손실 보고 (가장 어려운 고비)
+목표: UDP 시험 중 클라이언트가 1초마다 서버 측 손실을 받아 출력.
+
+설계 메모:
+- 새 상태 값 정의 (예: `#define LOSS_REPORT 30`). 기존 값과 겹치지 않게 `iperf_api.h` 확인
+- 메시지 형식: `[상태 1바이트][interval_packets][interval_lost]`. 정수는 network byte order(`htonl`/`ntohl`, 64비트면 변환 함수 확인). `SERVER_ERROR` 선례를 따름
+- 보낼 시점: 서버에서 `iperf_stats_callback()`이 구간 값을 계산한 직후, `test->max_loss >= 0`이고 UDP이며 서버가 수신 측일 때만
+- **함정 1**: `iperf_set_send_state()`는 송신 측 자신의 `test->state`를 바꾼다. 보고용으로 그대로 쓰면 서버 상태 머신이 깨진다 → 상태를 바꾸지 않고 `Nwrite`로 직접 쓰는 별도 함수를 만들 것
+- **함정 2**: `iperf_handle_message_client()`는 읽은 바이트를 바로 `test->state`에 덮어쓴다. `LOSS_REPORT`를 받으면 payload를 읽은 뒤 **이전 상태(TEST_RUNNING)로 복구**해야 함
+- 스레드 문맥 확인: 통계·보고 콜백이 어느 스레드에서 도는지(타이머가 메인 select 루프에서 처리되는지) 확인 후, 제어 소켓 쓰기를 메인 스레드에서만 하도록 할 것. 스트림 스레드가 쓰는 카운터를 읽을 때 동기화 필요 여부 확인
+- 방향: 기본(클라이언트→서버)에서는 서버가 수신 측이라 보고가 필요. `-R`이면 클라이언트가 수신 측이라 보고 불필요. `--bidir`는 복잡 → **초기 범위는 기본 방향만 지원하고 `-R`/`--bidir`와 함께 쓰면 오류로 막는 것을 제안** (사용자 확인 필요)
+- 하위 호환: 서버가 이 기능을 모르면(구버전) 보고가 안 옴 → 클라이언트는 보고 없음에 대비
+
+완료 기준:
+- `./src/iperf3 -c 127.0.0.1 -u -b 30M -t 5 --max-loss 1` 실행 시 클라이언트에 1초마다 예: `[report] lost 12 / 1908 (0.63%)`
+- `tc ... rate 50mbit limit 50` 후 `-b 80M`이면 보고 손실률이 약 30%대
+- 옵션 없이 실행하면 출력·동작 변화 없음, 기존 TCP 시험 정상
+
+### 3단계. 클라이언트가 전송 중 목표 속도 변경
+- 보고를 받으면 목표 속도를 바꾸는 함수 (처음엔 단순 규칙: 손실 > 기준이면 20% 하향, 아니면 20% 상향)
+- **함정 3**: `iperf_check_throttle()`은 `start_time_fixed`부터의 **누적 평균**(`bytes_sent*8 / 경과 시간`)을 목표 속도와 비교한다. 시험 중 `settings->rate`만 바꾸면 하향 시 한동안 전송 정지, 상향 시 몰아서 전송(burst)이 생김 → 속도 변경 시점을 기준으로 다시 계산하도록 기준 시각·기준 바이트를 따로 두는 방식 필요
+- **함정 4**: `settings->rate`는 스트림 스레드들이 계속 읽는다. 메인 스레드에서 바꿀 때 data race → atomic 또는 별도 동기화 설계
+- 완료 기준: 1초 구간 출력의 Bitrate가 보고에 따라 실제로 오르내림, burst/정지 없음
+
+### 4단계. 탐색 로직 (한 연결 안에서)
+- 상한 = `--max-bitrate`. 이분 탐색: 통과 최고 속도와 실패 최저 속도 사이 중간으로 이동
+- 잡음 처리: 경계 근처 2~3초 유지하며 재확인. 종료 조건: 두 값 차이가 상한의 5% 이하
+- 최종 출력: 시험한 속도별 결과(손실, 판정, 실패 이유)와 최종 속도. `-J` 출력에도 결과 포함
+- 도움말의 TODO 3줄 추가:
+```
+  --max-loss #              UDP only: maximum acceptable packet loss (%).
+                            Used as the pass criterion for rate search:
+                            a rate passes if its loss is at or below #,
+                            and fails if it is above.
+```
+- 완료 기준: `tc rate 50mbit limit 50`에서 결과가 약 50M 근처, 같은 조건 3회 결과가 비슷
+
+### 5단계. RTT 기준 (`--max-rtt`) — 기능 2와 프로브 공유
+- 데이터와 별도의 작은 UDP 프로브(예: 12바이트, 시퀀스·토큰 포함)를 주기적으로 보내 RTT 측정, p95 계산
+- 서버 측 echo 처리 필요 (포트·하위 호환 설계 결정 필요)
+- 손실 또는 RTT p95 중 하나라도 기준 초과 시 FAIL, 이유 표시 `(RTT)`/`(loss)`
+- 참고 프로토타입: `qos-lab/` (libiperf를 바깥에서 반복 호출하는 별도 프로그램, `probe.c`의 echo·RTT·p95 로직 재사용 가능). 단 이 래퍼 방식 자체는 최종 결과물이 아님
+- 완료 기준: 큰 큐(`tc rate 50mbit`, limit 기본)에서 손실 0%여도 RTT 기준으로 50M 근처에서 멈춤
+
+### 6단계. 검증·정리
+- 조건별 결과 표: 병목 20/50/100 Mbit × 큐 크게/작게
+- qos-lab(바깥 반복 실행)과 소요 시간·결과 비교 → 발표 근거
+- Doxygen 주석, PR 작성(한국어), 리뷰 요청
+
+---
+
+## 7. 결정 사항
+
+### 확정 (2026-12-01)
+- 상한은 새 옵션 `--max-bitrate` (`-b` 재사용 안 함)
+- 탐색은 `--search`로 명시적으로 켬 (`--max-loss`만으로 자동 탐색하지 않음)
+- 작업 순서: 반복 측정 탐색(B) 먼저 → 지연 기준(C) → 한 연결 안 탐색(개선 단계)
+- UDP 1번 기능 먼저, TCP 확장은 이후
+
+### 미정 (팀 결정 후 진행, 정해지면 이 파일을 PR로 갱신)
+- `--search`와 `-b` 동시 사용 시 오류 vs `-b` 무시
+- `-R`/`--bidir`와 `--search` 동시 사용 시 처리 (초기엔 오류로 막는 것을 제안)
+- 개선 단계의 상태 값 번호와 메시지 payload 형식
+- 2번 기능과 공유할 구조체 필드·옵션 이름 (충돌 방지 위해 함께 커밋 권장)
+- 프로브 포트(5201 공유 vs 별도) — EC2 보안 그룹 UDP 허용 필요 여부
+
+### TCP 확장 아이디어 (1번 완료 후)
+- TCP 큐 지연 표시: 현재 RTT − 최소 RTT를 1초 출력에 표시. iperf3는 `tcpi_rtt`, `tcpi_rttvar`, cwnd, snd_wnd, 재전송은 읽지만 커널의 `tcpi_min_rtt`는 안 읽음 (EC2 `/usr/include/linux/tcp.h`에서 필드 존재 확인 필요)
+- 지연 기준 TCP 최대 속도 탐색: B/개선 단계의 탐색 로직 재사용, 기준을 큐 지연으로
+- TCP 속도 저하 원인 판정: `tcpi_busy_time`, `tcpi_rwnd_limited`, `tcpi_sndbuf_limited`로 수신 창/송신 버퍼/네트워크 제한 구분 (리눅스 전용, `#if` 필요)
+
+## 8. 하지 말 것
+- master에 직접 push, esnet/iperf로 PR
+- 바깥 셸 스크립트로 기능을 대체 (교수님 지적 대상). 반복 측정(B)도 반드시 iperf3 내부 코드로 구현
+- 옵션 미사용 시 기존 출력/동작 변경
+- 디버그 출력이 남은 채 커밋
+- 검증 없이 "동작한다"고 보고. 반드시 빌드 + 위 완료 기준 명령으로 확인 후 보고
+- `CLAUDE.local.md`를 커밋
