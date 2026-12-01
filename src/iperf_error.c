@@ -233,6 +233,9 @@ iperf_strerror(int int_errno)
         case IEMAXBITRATE:
             snprintf(errstr, len, "--max-bitrate must be greater than 0");
             break;
+        case IESEARCHBIDIR:
+            snprintf(errstr, len, "--search cannot be used with --bidir");
+            break;
         case IESETCLIENTAUTH:
             snprintf(errstr, len, "you must specify a username, password, and path to a valid RSA public key");
             break;

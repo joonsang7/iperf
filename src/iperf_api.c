@@ -2035,6 +2035,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
      *   --max-loss, --max-bitrate : 탐색의 기준·범위라서 --search 없이는 의미 없음
      *   -u                        : 손실률 기준은 UDP에만 있음 (TCP는 재전송)
      *   rate_flag                 : -b를 썼으면 1. -b("이 속도로 보내라")는 탐색과 충돌
+     *   bidirectional             : 두 방향 손실을 어떻게 판정할지 미정이라 우선 막음 (-R은 허용)
      *   오류 문구는 main()이 iperf_strerror()로 출력한다.
      */
     if (!test->search && (test->max_loss >= 0 || test->max_bitrate > 0)) {
@@ -2052,6 +2053,10 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         }
         if (rate_flag) {
             i_errno = IESEARCHBITRATE;
+            return -1;
+        }
+        if (test->bidirectional) {
+            i_errno = IESEARCHBIDIR;
             return -1;
         }
     }

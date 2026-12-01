@@ -469,12 +469,14 @@ enum {
      *   IESEARCHONLY    : --max-loss/--max-bitrate만 있고 --search가 없음
      *   IESEARCHBITRATE : --search와 -b를 같이 씀 (-b의 뜻이 탐색과 충돌)
      *   IEMAXBITRATE    : --max-bitrate 값이 0 이하
+     *   IESEARCHBIDIR   : --search와 --bidir를 같이 씀 (양방향 판정 규칙 미정이라 막음)
      */
     IESEARCHUDP = 42,       // --search requires UDP
     IESEARCHARGS = 43,      // --search requires --max-loss and --max-bitrate
     IESEARCHONLY = 44,      // --max-loss and --max-bitrate require --search
     IESEARCHBITRATE = 45,   // --search cannot be used with -b
     IEMAXBITRATE = 46,      // --max-bitrate must be greater than 0
+    IESEARCHBIDIR = 47,     // --search cannot be used with --bidir
 
     /* Test errors */
     IENEWTEST = 100,        // Unable to create a new test (check perror)
