@@ -30,6 +30,7 @@ void measure(const Plan *plan, uint64_t bps, Load *load, Rtt *rtt);
 int load_ok(double actual, uint64_t target);
 double median3(double a, double b, double c);
 cJSON *read_json(const char *path);
+void save_text(const char *path, const char *contents);
 void save_json(const char *path, cJSON *root);
 const cJSON *field(const cJSON *obj, const char *key);
 double number(const cJSON *node, double min, double max);
@@ -39,4 +40,8 @@ void scan(Plan *plan, uint64_t cap, const char *output);
 void scan_auto(Plan *plan, uint64_t optional_cap, const char *output);
 void profile(const char *plan_path, const char *output);
 void compare(const char *before, const char *after);
+void plot(const char *before, const char *after, const char *output);
+void print_rtt_chart(const Plan *plan, const double before[STAGES], const double after[STAGES]);
+void save_rtt_svg(const char *path, const Plan *plan,
+                  const double before[STAGES], const double after[STAGES]);
 #endif

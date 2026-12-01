@@ -38,25 +38,30 @@ cJSON *read_json(const char *path)
     if (!root) die("malformed JSON");
     return root;
 }
-/* Publish complete files only. An existing experiment is never overwritten. */
-void save_json(const char *path, cJSON *root)
+/* JSON과 SVG 모두 임시 파일에 완전히 기록한 뒤 기존 파일을 덮어쓰지 않고 저장한다. */
+void save_text(const char *path, const char *contents)
 {
     size_t size = strlen(path) + sizeof(".XXXXXX");
     char *tmp = malloc(size);
-    char *json = cJSON_Print(root);
-    if (!tmp || !json) die("out of memory");
+    if (!tmp) die("out of memory");
     snprintf(tmp, size, "%s.XXXXXX", path);
     int fd = mkstemp(tmp);
     if (fd < 0) { perror(path); exit(EXIT_FAILURE); }
     FILE *f = fdopen(fd, "w");
     int ok = 0;
     if (f) {
-        ok = fprintf(f, "%s\n", json) >= 0;
+        ok = fprintf(f, "%s\n", contents) >= 0;
         if (fclose(f)) ok = 0;
     } else close(fd);
     if (!ok || link(tmp, path)) { perror(path); unlink(tmp); die("could not save; use a fresh filename"); }
     unlink(tmp);
     free(tmp);
+}
+void save_json(const char *path, cJSON *root)
+{
+    char *json = cJSON_Print(root);
+    if (!json) die("out of memory");
+    save_text(path, json);
     cJSON_free(json);
 }
 cJSON *make_plan(const Plan *p)
