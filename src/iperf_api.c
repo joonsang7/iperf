@@ -1458,7 +1458,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                  *  end == optarg : 숫자를 하나도 못 읽음 (예: "abc")
                  *  *end != '\0'  : 숫자 뒤에 다른 글자가 남음 (예: "1abc")
                  *  v < 0, v > 100: 퍼센트 범위를 벗어남 (예: "150") */
-                if (end == optarg || *end != '\0' || v < 0 || v > 100) {
+                if (end == optarg || *end != '\0' || !isfinite(v) || v < 0 || v > 100) {
                     i_errno = IEMAXLOSS;   /* 어떤 오류인지 기록 */
                     return -1;             /* 옵션 처리 실패 → 프로그램이 오류 문구 출력 후 종료 */
                 }

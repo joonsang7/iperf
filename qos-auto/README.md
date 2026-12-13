@@ -61,6 +61,8 @@ mkdir -p results
 
 `--loss 1`은 송신률 탐색에 적용하는 수신 손실률 기준 1%입니다. `--rtt-p95 40`은 `profile`과 `compare`의 판정에 적용할 RTT p95 기준 40 ms를 계획에 저장합니다. 기본 자동 탐색은 속도 상한 입력 없이 실행합니다. 실습 범위를 제한하고 싶은 경우에만 `--cap 30`처럼 Mbps 단위 상한을 추가합니다. `--out`을 생략하면 `results/plan.json`에 저장합니다. 기존 파일을 보호하므로 새 실험은 새 파일명을 사용하세요. 옵션 설명은 `./qos-auto/qos scan --help`에서 확인할 수 있습니다.
 
+iperf3 본체의 `--max-loss`는 UDP 시험의 설정값을 서버에 전달하는 옵션입니다. 손실률 판정과 송신률 탐색을 실행하려면 위 예시처럼 `qos scan --loss`를 사용합니다.
+
 `Selected target`과 `Saved plan`이 나온 다음, **공유기 설정을 바꾸기 전에** 실행합니다.
 
 ```sh

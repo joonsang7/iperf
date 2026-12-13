@@ -20,7 +20,7 @@ int main(void)
     iperf_set_test_role(test, 'c');
     iperf_set_test_server_hostname(test, "127.0.0.1");
     iperf_set_test_server_port(test, 5201);
-    iperf_set_test_rate(test, 3000000);  // 1 Mbps
+    iperf_set_test_rate(test, 3000000);  // 3 Mbps
     iperf_set_test_duration(test, 3);   // 3초
     iperf_set_test_blksize(test, 1200);  // 데이터그램 길이
     iperf_set_test_num_streams(test, 1);
