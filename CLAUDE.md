@@ -49,7 +49,7 @@
 |---|---|
 | `--search`인데 `-u` 없음 | 오류 |
 | `--search`인데 `--max-loss` 또는 `--max-bitrate` 없음 | 오류 (필수) |
-| `--max-loss`/`--max-bitrate`만 있고 `--search` 없음 | 오류 ("requires --search") — 현재 `--max-loss`는 UDP 검사만 있으므로 이 검사로 교체·보강 |
+| `--max-loss`/`--max-bitrate`만 있고 `--search` 없음 | 오류 (IESEARCHONLY 44, "requires --search") |
 | `--max-rtt`만 있고 `--search` 없음 | 오류 (IESEARCHONLY, 문구에 `--max-rtt` 추가) |
 | `--search`인데 `--max-rtt` 없음 | 허용 (손실·수신률 기준만으로 탐색, 지금 동작 그대로) |
 | `--max-rtt` 범위 밖 / 숫자 아님 | 오류 (IEMAXRTT 48, 범위 0 초과 10000 ms 이하) |
@@ -150,7 +150,7 @@ sudo tc qdisc del dev lo root                               # 반드시 해제
 
 ## 4. 완료한 작업: `--max-loss` 옵션 추가 (1~4단계, 이준상)
 
-브랜치 `feature/max-loss` (PR로 master에 merge 예정), 커밋 메시지 `--max-loss 옵션 추가 (파싱, 값 검사, 서버 전달)`.
+브랜치 `feature/max-loss` (PR #3으로 master에 병합), 커밋 메시지 `--max-loss 옵션 추가 (파싱, 값 검사, 서버 전달)`.
 `git diff --stat`: 5 files, +84 lines (주석 제외 코드 약 30줄), 삭제 0줄.
 **동작(속도 탐색)은 아직 없음.** 값을 읽고, 검사하고, 서버까지 전달만 한다.
 변경 내용 확인: `git show feature/max-loss` 또는 `git log -p master..feature/max-loss`
@@ -208,7 +208,7 @@ sudo tc qdisc del dev lo root                               # 반드시 해제
 **순서 (2026-12-01 결정)**: 회의안(반복 측정)을 iperf3 안에서 먼저 완성 → 확실한 결과물 확보 → 그다음 한 연결 안에서 탐색하도록 개선.
 아래 A~D가 먼저, 그 뒤의 "개선 단계"(기존 2~3단계 설계 메모)가 나중이다.
 
-### A. `--search`, `--max-bitrate` 옵션 추가
+### A. `--search`, `--max-bitrate` 옵션 추가 — **완료 (2026-12-12, `feature/search`)**
 - `--max-loss` 때와 같은 경로: `iperf_api.h` OPT 번호(37, 38 — 실제 마지막 번호 확인), `iperf.h` 필드(`int search;`, `iperf_size_t max_bitrate;` 등), `iperf_defaults()`·`iperf_reset_test()` 초기화, `longopts`, `case`, 도움말
 - `--max-bitrate` 값은 `unit_atof_rate(optarg)`로 변환 (`case 'b'` 참고)
 - 위 "옵션 조합 규칙" 표의 검사를 파싱 후에 구현. 오류 번호는 필요 시 추가 (IEMAXLOSS 다음 번호)
