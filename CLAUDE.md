@@ -2,7 +2,7 @@
 
 이 파일은 Claude Code가 이 저장소에서 작업할 때 먼저 읽는 **팀 공용** 프로젝트 안내서다 (git으로 공유, 수정은 PR로).
 개인 설정·메모는 각자 `CLAUDE.local.md`에 둔다 (`.gitignore` 대상, Claude Code가 이 파일 뒤에 이어서 읽음).
-작성: 2026-11-27, 갱신: 2026-12-14 (`--max-rtt`·프로브 완료, `--profile`·결과 막대 표·`--live` 이식 반영), 기준 소스: esnet/iperf master 3.22+ (커밋 1983984, 2026-11-19).
+작성: 2026-11-27, 갱신: 2026-12-14 (`--max-rtt`·프로브 완료, `--profile`·결과 막대 표·`--live` 이식, 미정 항목 정리), 기준 소스: esnet/iperf master 3.22+ (커밋 1983984, 2026-11-19).
 줄 번호는 참고용이다. 버전에 따라 어긋나므로 항상 `grep -n`으로 실제 위치를 확인할 것.
 
 ---
@@ -39,7 +39,7 @@
 | `--max-bitrate #[KMG]` | 탐색 범위: 시험할 최대 속도 (상한) | `-b`와 같은 형식 (`unit_atof_rate`) | **완료** |
 | `--max-rtt #` | 합격 기준: 허용 지연 RTT p95 (ms), 부하 중 별도 UDP 프로브로 측정 | 0보다 크고 10000 이하, 소수 가능 | **완료** (C단계) |
 | `--profile NAME` | 사용 목적별 탐색 프리셋: `gaming`, `streaming`, `meeting` (방향·기준·상한 자동) | 이름 | **완료** (E단계) |
-| `--live` | 탐색 중 실시간 터미널 화면 (0.2초 속도 그래프, 직전 시험 결과, 시험 기록 표) | 없음 | **완료** (F단계, PR 대기) |
+| `--live` | 탐색 중 실시간 터미널 화면 (0.2초 속도 그래프, 직전 시험 결과, 시험 기록 표) | 없음 | **완료** (F단계, PR #17·#19) |
 - 상한은 `-b` 재사용이 아니라 **새 옵션**: `-b`("이 속도로 보내라")의 뜻을 바꾸지 않고, 기존 사용자에게 영향 없음
 - 이름 규칙: 소문자+하이픈, 속도는 iperf3 용어인 `bitrate`, 기준은 `max-` 접두어. iperf3 기존 긴 옵션과 겹치지 않음을 확인함
 - 손실률 실무 기준: 보통 0.1~1%. 10%는 실사용 기준으로는 느슨함(시연용)
@@ -285,9 +285,9 @@ Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
 - 검증 (루프백): 병목 없음 세 프리셋 SUITABLE. `tc rate 20mbit`에서 streaming 19.53M SUITABLE, gaming UNSUITABLE(다운로드 5.7M 부족), meeting 방향별 9.375M SUITABLE. `make check` 5/5(`t_api`에 프리셋 파싱 시험), ASan 0
 - 할 것: 실제 네트워크(맥북 ↔ EC2, UDP 5202 허용됨)에서 세 프리셋 확인
 
-### F. 결과 막대 표·`--live` 실시간 화면 — **완료 (2026-12-14, `feature/search-graph`, PR 승인 대기)**
+### F. 결과 막대 표·`--live` 실시간 화면 — **완료 (2026-12-14, `feature/search-graph`, PR #17 병합)**
 - 원형: graphtest 브랜치(이주형, 8857d1b)의 `search_print_chart()`·`search_draw()`. 이준상이 master로 이식 (12/14)
-- 결과 막대 표: `--search`가 끝나면(텍스트 출력, `--profile` 아님) 후보를 **목표 속도 순**으로 받은 속도 막대, 최대 손실 막대(기준선 `|`), 판정과 이유, 선택 `*`. 색은 터미널이고 `NO_COLOR`가 없을 때만. `-J`·`--profile` 출력은 그대로
+- 결과 막대 표: `--search`가 끝나면(텍스트 출력, `--profile` 아님) 후보를 **목표 속도 순**으로 받은 속도 막대, 최대 손실 막대(기준선 `|`), 판정과 이유, 선택 `*`. 색은 터미널이고 `NO_COLOR`가 없을 때만. `-J`·`--profile` 출력은 그대로. `--live`를 써도 실시간 화면(DONE) 아래에 이어서 출력 (12/14, PR #19. 처음엔 graphtest처럼 생략했으나 실시간 화면만으로는 후보별 최종 비교가 안 보임)
 - `--live` (`OPT_LIVE` 41, `IELIVE` 52): 시험 test를 `--json-stream`(full output)·보고 간격 0.2초로 돌려 interval 이벤트마다 화면을 다시 그림. 화면 상태는 `iperf_search.c`의 `search_live` 하나 (시험마다 test를 새로 만들기 때문)
 - graphtest와 다른 점: 실시간 화면은 `--live`일 때만(graphtest는 `--search`면 자동), RTT는 내장 프로브 결과(시험 끝에 한 번), 막대 표는 시험 순서 대신 속도 순, `QOS_EVENTS`·`qos-auto/terminal.c`·`terminal.sh`는 옮기지 않음(iperf3 바깥 프로그램)
 - 측정 영향 검사 (루프백, 같은 조건에서 `--live` 없음/있음 번갈아 3회씩, 시험 330회, 임시 기록 코드는 커밋 안 함)
@@ -379,12 +379,13 @@ Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
 - 프로브 접점(필드 3개 + getter), 포트(서버 포트 + 1), 응답 0이면 오류 `IERTTPROBE` (12/14, 이준상). 상세는 C단계
 - `--profile` (12/14, 이준상): graphtest의 프리셋을 master로 이식. 직접 준 `--max-loss`·`--max-rtt`·`--max-bitrate`가 프리셋보다 우선, 프리셋 RTT는 내장 프로브, 1200바이트는 `--profile`일 때만. 상세는 E단계
 - graphtest 그래프 (12/14, 이준상): 결과 막대 표는 `--search` 끝에 자동, 실시간 화면은 `--live`일 때만, `QOS_EVENTS`·바깥 뷰어는 안 옮김. 측정 영향은 A/B로 확인 후 적용. 상세는 F단계
+- `gaming`·`streaming` 손실 기준 (12/14, 이준상): 지금은 없음(`loss_pct` -1) → 루프백 `tc netem loss 5%`에서 streaming이 SUITABLE (12/14 2회 확인), gaming은 프로브 응답률 95% 기준에 걸려 우연히 HOLD.
+  발표(12/15)에서는 한계로 밝히고 코드는 바꾸지 않음. 이후 두 프리셋 모두 **1%**로 넣음: ITU-T G.1010 Table I.1 영상 서비스(Videophone, One-way video) 손실 1% 미만.
+  구현 시 `search_profiles[]`의 `loss_pct`, 도움말, `t_api`의 프리셋 `max_loss` 기대값 수정, `tc netem loss 5%` → FAIL `(loss)` 확인
 
 ### 미정 (팀 결정 후 진행, 정해지면 이 파일을 PR로 갱신)
 - `--profile` 후속 (팀 결정): `rtt_idle_p95`(부하 전 RTT) 측정해 보고서에 넣을지, 프리셋 추가 여부
-- `gaming`·`streaming` 손실 기준: 지금은 없음(`loss_pct` -1). 루프백 `tc netem loss 5%`에서 streaming이 SUITABLE (12/14 확인), gaming은 프로브 응답률 95% 기준에 걸려 우연히 HOLD. 기준값(출처 포함)을 정해 넣을지 결정
 - 개선 단계의 상태 값 번호와 메시지 payload 형식
-- 2번 기능과 공유할 구조체 필드·옵션 이름 (충돌 방지 위해 함께 커밋 권장)
 
 ### TCP 확장 아이디어 (1번 완료 후)
 - TCP 큐 지연 표시: 현재 RTT − 최소 RTT를 1초 출력에 표시. iperf3는 `tcpi_rtt`, `tcpi_rttvar`, cwnd, snd_wnd, 재전송은 읽지만 커널의 `tcpi_min_rtt`는 안 읽음 (EC2 `/usr/include/linux/tcp.h`에서 필드 존재 확인 필요)
