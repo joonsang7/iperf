@@ -123,6 +123,7 @@ typedef atomic_uint_fast64_t atomic_iperf_size_t;
  */
 #define OPT_MAX_RTT 39
 #define OPT_PROFILE 40   /* --profile NAME (사용 목적별 탐색 프리셋) */
+#define OPT_LIVE 41      /* --live (탐색 중 실시간 터미널 화면) */
 
 /* states */
 #define TEST_START 1
@@ -500,6 +501,11 @@ enum {
      */
     IEPROFILE = 50,         // --profile requires --search -u and a known name
     IEPROFILEMODE = 51,     // --profile cannot be combined with -R/--bidir/-n/-k/-F
+    /*
+     *   IELIVE : --live는 --search 화면이라 --search 필요. 화면을 다시 그리므로
+     *            터미널 출력만 (-J, --logfile, 파이프·리다이렉션이면 화면이 깨짐)
+     */
+    IELIVE = 52,            // --live requires --search and terminal output
 
     /* Test errors */
     IENEWTEST = 100,        // Unable to create a new test (check perror)

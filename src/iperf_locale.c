@@ -214,6 +214,9 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            "                            RTT p95 <=150ms, jitter <=40ms, loss <=2%%\n"
                            "                            --max-loss/--max-rtt/--max-bitrate override the preset;\n"
                            "                            RTT uses the built-in probe on UDP server port + 1\n"
+                           /* --live 도움말: 측정 영향 검사 결과는 iperf_search.c 주석 */
+                           "  --live                    with --search: redraw a live terminal view\n"
+                           "                            (0.2 s rate graph, trial table) during the search\n"
                            "  -w, --window    #[KMG]    set send/receive socket buffer sizes\n"
                            "                            (indirectly sets TCP window size)\n"
 

@@ -29,6 +29,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
@@ -156,6 +157,370 @@ search_num(cJSON *obj, const char *key)
     return (v && cJSON_IsNumber(v)) ? v->valuedouble : NAN;
 }
 
+/*
+ *   --live 실시간 화면과 결과 막대 표 (graphtest의 이주형 구현을 옮김)
+ *   시험마다 새 test를 만들므로 화면 상태는 탐색 전체에 하나만 둔다 (search_live).
+ *   test           : 탐색을 시작한 test (출력 파일, 기준값)
+ *   candidates     : 후보 배열,  current : 지금 시험 중인 후보
+ *   completed      : 판정이 끝난 후보 수,  trial : 지금 후보의 몇 번째 시험인지 (1~3)
+ *   rate, count    : 최근 SEARCH_HISTORY개의 0.2초 구간 속도 (Mbit/s). 후보가 바뀌어도 이어 그린다
+ *   elapsed        : 지금 시험의 경과 시간 (초)
+ *   best           : 끝난 뒤 선택된 후보 (-1이면 아직 없음),  color : ANSI 색 사용 여부
+ */
+enum { SEARCH_HISTORY = 120 };
+#define SEARCH_LIVE_INTERVAL 0.2   /* --live 화면 갱신 간격 (초). 시험의 보고 간격도 이 값으로 바꾼다 */
+
+struct search_view {
+    struct iperf_test *test;
+    const struct search_cand *candidates;
+    const struct search_cand *current;
+    int completed, trial, count, best, color;
+    double rate[SEARCH_HISTORY];
+    double elapsed;
+};
+
+static struct search_view *search_live;   /* --live일 때만 non-NULL */
+
+static const char *search_verdict[] = { "PASS", "FAIL", "HOLD" };
+static const char *search_colors[] = { "\033[32m", "\033[31m", "\033[33m" };   /* 초록·빨강·노랑 */
+
+static const char *search_reason_code(const struct search_cand *c);
+static double search_num(cJSON *obj, const char *key);
+static void search_draw(struct search_view *v, const char *status);
+
+/* 색은 터미널이고 NO_COLOR가 없을 때만 (파일로 보낸 결과에 제어 문자가 섞이지 않게) */
+static int
+search_use_color(struct iperf_test *test)
+{
+    const char *term = getenv("TERM");
+    return isatty(fileno(test->outfile)) && !getenv("NO_COLOR") && term && strcmp(term, "dumb");
+}
+
+/* 막대 한 칸 = 값/scale의 1/SEARCH_BAR_WIDTH. limit 위치(기준선)에는 칸 사이에 '|'를 넣는다 */
+enum {
+    SEARCH_BAR_WIDTH = 14,
+    SEARCH_BAR_SIZE = SEARCH_BAR_WIDTH * (sizeof("█") - 1) + 2
+};
+
+static int
+search_cells(double value, double scale)
+{
+    if (!(value > 0) || !(scale > 0))
+        return 0;
+    if (value >= scale)
+        return SEARCH_BAR_WIDTH;
+    return (int) (value / scale * SEARCH_BAR_WIDTH + 0.5);
+}
+
+static void
+search_bar(char *out, int filled, int limit)
+{
+    int i;
+    for (i = 0; i <= SEARCH_BAR_WIDTH; ++i) {
+        if (i == limit)
+            *out++ = '|';
+        if (i < SEARCH_BAR_WIDTH) {
+            if (i < filled) {
+                memcpy(out, "█", sizeof("█") - 1);
+                out += sizeof("█") - 1;
+            } else
+                *out++ = '.';
+        }
+    }
+    *out = '\0';
+}
+
+/* 후보 한 줄에 쓸 값: 받은 속도(PASS면 중앙값, 아니면 마지막 시험), 시험 중 최대 손실 */
+static double
+search_cand_rx(const struct search_cand *c, int done)
+{
+    if (done && c->verdict == VERDICT_PASS)
+        return c->median;
+    return c->runs ? c->received[c->runs - 1] : NAN;
+}
+
+static double
+search_cand_loss(const struct search_cand *c)
+{
+    double loss = 0;
+    int k;
+    for (k = 0; k < c->runs; ++k)
+        loss = fmax(loss, c->loss[k]);
+    return loss;
+}
+
+/* 손실 막대의 눈금: 기준(--max-loss)과 측정된 최대 손실 중 큰 값. 기준이 없고 손실도 0이면 1% */
+static double
+search_loss_scale(const struct iperf_test *test, const struct search_cand *c, int n)
+{
+    double scale = fmax(0, test->max_loss);
+    int i;
+    for (i = 0; i < n; ++i)
+        scale = fmax(scale, search_cand_loss(&c[i]));
+    return scale > 0 ? scale : 1;
+}
+
+/*
+ *   결과 막대 표: 탐색이 끝난 뒤 후보를 목표 속도 순으로 한 줄씩.
+ *   속도가 오를 때 어디서부터 손실·수신이 무너지는지 한눈에 보이게 한다.
+ *   --live 없이 텍스트 출력이고 --profile이 아닐 때 (프로필은 자체 보고서가 있음)
+ */
+static void
+search_print_chart(struct iperf_test *test, const struct search_cand *c, int n, int best)
+{
+    int order[SEARCH_MAX_CANDS];
+    int color = search_use_color(test);
+    double scale = search_loss_scale(test, c, n);
+    int limit = search_cells(test->max_loss, scale);
+    char label[32];
+    int i, j, k;
+
+    /* 시험 순서(#)는 그대로 두고, 표시는 목표 속도 오름차순 */
+    for (i = 0; i < n; ++i)
+        order[i] = i;
+    for (i = 1; i < n; ++i)
+        for (j = i; j > 0 && c[order[j]].target < c[order[j - 1]].target; --j) {
+            k = order[j]; order[j] = order[j - 1]; order[j - 1] = k;
+        }
+
+    snprintf(label, sizeof(label), "Loss (0-%.3g%%)", scale);
+    iperf_printf(test, "\nSearch result   cap %g Mbit/s   loss limit %g%% ('|')   * selected\n",
+                 test->max_bitrate / 1e6, test->max_loss);
+    iperf_printf(test, " #     Target  Received  %-*s  Max loss  %-*s  Result\n",
+                 SEARCH_BAR_WIDTH, "Received/cap", SEARCH_BAR_WIDTH + 1, label);
+    for (j = 0; j < n; ++j) {
+        const struct search_cand *a = &c[order[j]];
+        char rx_bar[SEARCH_BAR_SIZE], loss_bar[SEARCH_BAR_SIZE], rx_txt[16];
+        double rx = search_cand_rx(a, 1);
+        const char *on = color ? search_colors[a->verdict] : "", *off = color ? "\033[0m" : "";
+
+        if (isfinite(rx))
+            snprintf(rx_txt, sizeof(rx_txt), "%9.3f", rx / 1e6);
+        else
+            snprintf(rx_txt, sizeof(rx_txt), "%9s", "--");
+        search_bar(rx_bar, isfinite(rx) ? search_cells(rx, test->max_bitrate) : 0, -1);
+        search_bar(loss_bar, search_cells(search_cand_loss(a), scale), limit);
+        iperf_printf(test, "%2d %10.3f %s  %s  %7.3f%%  %s%s%s  %s%s%s%s%s%s\n",
+                     order[j] + 1, a->target / 1e6, rx_txt, rx_bar, search_cand_loss(a),
+                     on, loss_bar, off, on, search_verdict[a->verdict], off,
+                     a->verdict == VERDICT_PASS ? "" : " (",
+                     a->verdict == VERDICT_PASS ? "" : search_reason_code(a),
+                     a->verdict == VERDICT_PASS ? (order[j] == best ? " *" : "") : ")");
+    }
+    iperf_printf(test, "Received = median for PASS, last trial for FAIL/HOLD. Mbit/s.\n\n");
+}
+
+/* 판정이 끝난 후보 중 지금까지 가장 좋은 것 (선택 규칙과 같음) */
+static int
+search_leader(const struct search_cand *c, int n)
+{
+    int i, best = -1;
+    for (i = 0; i < n; i++)
+        if (c[i].verdict == VERDICT_PASS && (best < 0 || c[i].median > c[best].median))
+            best = i;
+    return best;
+}
+
+/* --live 화면 아래쪽 시험 기록 표. 남은 줄 수(available)만큼 최근 후보만 */
+static void
+search_trials(const struct search_view *v, int cols, int available)
+{
+    FILE *out = v->test->outfile;
+    const struct iperf_test *test = v->test;
+    int n = (int) (v->current - v->candidates) + 1;
+    int bars = cols >= 100;
+    int i, k, first = n >= available ? n - available + 1 : 0;
+    double scale = search_loss_scale(test, v->candidates, n);
+
+    if (available < 2 || cols < 60)
+        return;
+    fputs(" #     Target       RX1       RX2       RX3    Median  MaxLoss", out);
+    if (bars) {
+        char label[32];
+        snprintf(label, sizeof(label), "Loss (0-%.3g%%)", scale);
+        fprintf(out, "  %-*s", SEARCH_BAR_WIDTH + 1, label);
+    }
+    fputs("  Result\033[K\n", out);
+    for (i = first; i < n; ++i) {
+        const struct search_cand *a = &v->candidates[i];
+        int done = i < v->completed;
+        fprintf(out, "%2d %10.3f", i + 1, a->target / 1e6);
+        for (k = 0; k < SEARCH_RUNS; ++k)
+            if (k < a->runs)
+                fprintf(out, " %9.3f", a->received[k] / 1e6);
+            else
+                fputs("        --", out);
+        if (done && a->verdict == VERDICT_PASS)
+            fprintf(out, " %9.3f", a->median / 1e6);
+        else
+            fputs("        --", out);
+        if (a->runs)
+            fprintf(out, " %7.3f%%", search_cand_loss(a));
+        else
+            fputs("       --", out);
+        if (bars) {
+            char bar[SEARCH_BAR_SIZE];
+            search_bar(bar, search_cells(search_cand_loss(a), scale),
+                       test->max_loss < 0 ? -1 : search_cells(test->max_loss, scale));
+            fprintf(out, "  %s", bar);
+        }
+        if (done)
+            fprintf(out, "  %s%s%s%s%s%s", v->color ? search_colors[a->verdict] : "",
+                    search_verdict[a->verdict], v->color ? "\033[0m" : "",
+                    a->verdict == VERDICT_PASS ? (i == v->best ? " *" : "") : " ",
+                    a->verdict == VERDICT_PASS ? "" : search_reason_code(a), "");
+        else
+            fprintf(out, "  %d/%d done", a->runs, SEARCH_RUNS);
+        fputs("\033[K\n", out);
+    }
+}
+
+/*
+ *   --live 화면을 제자리에서 다시 그린다 (커서를 맨 위로 옮겨 덮어쓰기, 줄 끝은 \033[K로 지움).
+ *   터미널 모드나 커서 표시는 바꾸지 않으므로 Ctrl-C로 멈춰도 터미널 복구가 필요 없다.
+ *   업로드 방향의 0.2초 속도는 보내는 속도라 거의 평평하다. 받는 쪽 손실은 시험이 끝나야 안다.
+ */
+static void
+search_draw(struct search_view *v, const char *status)
+{
+    static const char *blocks[] = { " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+    struct iperf_test *test = v->test;
+    const struct search_cand *c = v->current, *last;
+    FILE *out = test->outfile;
+    struct winsize size;
+    int cols = 80, rows = 24, width, height, start, x, y, index, leader, used;
+    double peak = 0, low, high, pad;
+    const char *on = v->color ? "\033[1;36m" : "", *off = v->color ? "\033[0m" : "";
+
+    if (!c)
+        return;
+    memset(&size, 0, sizeof(size));
+    if (ioctl(fileno(out), TIOCGWINSZ, &size) == 0) {
+        if (size.ws_col) cols = size.ws_col;
+        if (size.ws_row) rows = size.ws_row;
+    }
+    index = (int) (c - v->candidates);
+    last = c->runs ? c : (index > 0 ? c - 1 : NULL);
+    if (last && !last->runs)
+        last = NULL;
+    leader = v->best >= 0 ? v->best : search_leader(v->candidates, v->completed);
+
+    width = cols > SEARCH_HISTORY + 12 ? SEARCH_HISTORY : cols - 12;
+    if (width < 1) width = 1;
+    height = rows >= 24 ? 5 : rows >= 16 ? 3 : 1;
+    start = v->count > width ? v->count - width : 0;
+    low = v->count ? v->rate[start] : 0;
+    for (x = start; x < v->count; ++x) {
+        peak = fmax(peak, v->rate[x]);
+        low = fmin(low, v->rate[x]);
+    }
+    /* 일정한 속도도 보이도록 약간 여유를 두되, 1% 미만의 흔들림을 화면 전체로 키우지는 않는다 */
+    pad = fmax(peak * 0.005, (peak - low) * 0.08);
+    low = height == 1 ? 0 : fmax(0, low - pad);
+    high = peak + pad;
+
+    /* 1줄: 상태, 후보, 시험 번호 */
+    fprintf(out, "\033[H%s%-7s%s  #%d  %.3f Mbit/s  trial %d/%d", on, status, off,
+            index + 1, c->target / 1e6, v->trial, SEARCH_RUNS);
+    if (cols >= 72 && isfinite(v->elapsed) && v->elapsed > 0)
+        fprintf(out, "  %.1f s", v->elapsed);
+    fputs("\033[K\n", out);
+    /* 2줄: 단계, 기준, 지금까지 최선 */
+    if (!strcmp(status, "DONE"))
+        fputs("Finished", out);
+    else if (index < 4)
+        fprintf(out, "Sweep %d/4", index + 1);
+    else
+        fprintf(out, "Refine #%d", index - 3);
+    if (cols >= 72) {
+        if (test->max_loss >= 0)
+            fprintf(out, "  loss <= %g%%", test->max_loss);
+        if (test->max_rtt >= 0)
+            fprintf(out, "  RTT p95 <= %g ms", test->max_rtt);
+        if (test->profile)
+            fprintf(out, "  profile %s", test->profile->name);
+    }
+    if (leader >= 0)
+        fprintf(out, "  best #%d %.3f Mbit/s (median %.3f)", leader + 1,
+                v->candidates[leader].target / 1e6, v->candidates[leader].median / 1e6);
+    else
+        fputs("  best --", out);
+    /* 3줄: 0.2초 속도 (업로드면 보내는 쪽, -R이면 받는 쪽) */
+    fprintf(out, "\033[K\n%s / %g s  ", test->reverse ? "RX" : "TX", SEARCH_LIVE_INTERVAL);
+    if (v->count && v->elapsed > 0)
+        fprintf(out, "%.3f Mbit/s", v->rate[v->count - 1]);
+    else
+        fputs("--", out);
+    if (cols >= 72)
+        fprintf(out, "   peak %.3f Mbit/s", peak);
+    fputs("\033[K\n", out);
+    /* 그래프: 한 글자에 8단계 막대 */
+    for (y = height - 1; y >= 0; --y) {
+        if (y == height - 1) fprintf(out, "%8.5g ", high);
+        else if (y == 0) fprintf(out, "%8.5g ", low);
+        else fputs("         ", out);
+        fputs(v->color ? "│\033[36m" : "│", out);
+        for (x = start; x < start + width; ++x) {
+            int level = x < v->count && high > low ?
+                (int) ceil((v->rate[x] - low) / (high - low) * 8 * height) - 8 * y : 0;
+            fputs(blocks[level < 0 ? 0 : level > 8 ? 8 : level], out);
+        }
+        fputs(v->color ? "\033[0m│\033[K\n" : "│\033[K\n", out);
+    }
+    /* 직전 시험 결과 (받는 쪽 값은 시험이 끝나야 온다) */
+    if (last) {
+        int k = last->runs - 1;
+        fprintf(out, "Last #%d.%d  received %.3f Mbit/s  loss %.3f%%",
+                (int) (last - v->candidates) + 1, last->runs, last->received[k] / 1e6, last->loss[k]);
+        if (test->max_rtt >= 0) {
+            if (last->rtt[k] >= 0)
+                fprintf(out, "  RTT p95 %.2f ms (%d replies)", last->rtt[k], last->replies[k]);
+            else
+                fprintf(out, "  RTT p95 N/A (%d replies)", last->replies[k]);
+        }
+        if (test->bidirectional && isfinite(last->down[k]))
+            fprintf(out, "  down %.3f Mbit/s loss %.3f%%", last->down[k] / 1e6, last->down_loss[k]);
+    } else
+        fputs("Waiting for the first trial result", out);
+    fputs("\033[K\n", out);
+    used = height + 4;
+    search_trials(v, cols, rows - used - 1 - (!strcmp(status, "DONE") ? 4 : 0));
+    fputs("\033[J", out);
+    fflush(out);
+}
+
+/*
+ *   --live: 시험 test의 JSON 스트림 callback. 0.2초 구간("interval")마다 속도를 쌓고 다시 그린다.
+ *   t : 시험 1회용 test (화면 상태는 search_live에 있음)
+ */
+static void
+search_json_live(struct iperf_test *t, char *json)
+{
+    struct search_view *v = search_live;
+    cJSON *event, *sum;
+    const char *name;
+    double bps;
+
+    (void) t;
+    if (!v || !(event = cJSON_Parse(json)))
+        return;
+    name = cJSON_GetStringValue(cJSON_GetObjectItem(event, "event"));
+    if (name && !strcmp(name, "interval")) {
+        sum = cJSON_GetObjectItem(cJSON_GetObjectItem(event, "data"), "sum");
+        bps = search_num(sum, "bits_per_second");
+        if (isfinite(bps) && bps >= 0) {
+            if (v->count == SEARCH_HISTORY) {
+                memmove(v->rate, v->rate + 1, (SEARCH_HISTORY - 1) * sizeof(double));
+                v->count--;
+            }
+            v->rate[v->count++] = bps / 1e6;
+            v->elapsed = search_num(sum, "end");
+            search_draw(v, cJSON_IsTrue(cJSON_GetObjectItem(sum, "omitted")) ? "WARMUP" : "LIVE");
+        }
+    }
+    cJSON_Delete(event);
+}
+
 static int
 search_run_once(int argc, char **argv, struct search_cand *c, int i)
 {
@@ -175,8 +540,21 @@ search_run_once(int argc, char **argv, struct search_cand *c, int i)
     t->search = 0;
     /* 결과를 JSON으로 받기 위해 켜고, 화면 출력은 callback으로 막는다 */
     t->json_output = 1;
-    t->json_stream = 0;
-    iperf_set_test_json_callback(t, search_json_quiet);
+    if (search_live) {
+        /*
+         *   --live: 0.2초 구간 보고를 JSON 스트림으로 받아 화면을 그린다.
+         *   full_output = 1 : 스트림을 켜도 끝난 뒤 전체 JSON(json_output_string)을 남겨 결과를 읽는다
+         *   보고 간격은 통계 표시용이라 송신 속도 조절·최종 합계는 바뀌지 않는다 (측정 영향은 검사함)
+         */
+        t->json_stream = 1;
+        iperf_set_test_json_stream_full_output(t, 1);
+        iperf_set_test_stats_interval(t, SEARCH_LIVE_INTERVAL);
+        iperf_set_test_reporter_interval(t, SEARCH_LIVE_INTERVAL);
+        iperf_set_test_json_callback(t, search_json_live);
+    } else {
+        t->json_stream = 0;
+        iperf_set_test_json_callback(t, search_json_quiet);
+    }
 
     if (iperf_run_client(t) < 0)
         goto out;
@@ -269,6 +647,11 @@ search_run_retry(struct iperf_test *test, int argc, char **argv, struct search_c
         if (!first)
             sleep(SEARCH_PAUSE_SEC * (2 * attempt + 1));
         first = 0;
+        if (search_live) {
+            search_live->trial = i + 1;
+            search_live->elapsed = 0;
+            search_draw(search_live, attempt ? "RETRY" : "CONNECT");
+        }
         /* steal은 대기 시간을 빼고 시험 구간만 잰다 */
         have = (search_cpu_ticks(&st0, &tot0) == 0);
         if (search_run_once(argc, argv, c, i) == 0) {
@@ -412,7 +795,10 @@ static int
 search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_cand *c)
 {
     int i, s;
+    int quiet = test->json_output || search_live != NULL;   /* --live면 시험 줄 대신 화면 */
 
+    if (search_live)
+        search_live->current = c;
     c->verdict = VERDICT_PASS;
     for (i = 0; i < SEARCH_RUNS; i++) {
         /* steal이 높았던 시험은 결과를 버리고 SEARCH_STEAL_RETRIES번까지 다시 한다 */
@@ -428,18 +814,20 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             }
             if (c->steal[i] <= SEARCH_STEAL_MAX || s >= SEARCH_STEAL_RETRIES)
                 break;
-            if (!test->json_output)
+            if (search_live)
+                search_draw(search_live, "STEAL");
+            else if (!test->json_output)
                 iperf_printf(test, "target %7.2f Mbit/s  %d/%d  CPU steal %.1f%% > %d%%, repeating\n",
                              c->target / 1e6, i + 1, SEARCH_RUNS, c->steal[i] * 100,
                              (int) (SEARCH_STEAL_MAX * 100));
         }
         c->runs = i + 1;
         /* --max-rtt를 안 쓰면 출력은 원래 형식 그대로 */
-        if (!test->json_output && test->max_rtt < 0)
+        if (!quiet && test->max_rtt < 0)
             iperf_printf(test, "target %7.2f Mbit/s  %d/%d  sent %7.2f  received %7.2f  loss %.2f%%\n",
                          c->target / 1e6, i + 1, SEARCH_RUNS,
                          c->sent[i] / 1e6, c->received[i] / 1e6, c->loss[i]);
-        else if (!test->json_output) {
+        else if (!quiet) {
             char rtt[32];   /* 측정 못 했으면 "N/A" */
             if (c->rtt[i] < 0)
                 snprintf(rtt, sizeof(rtt), "N/A");
@@ -450,7 +838,7 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
                          c->sent[i] / 1e6, c->received[i] / 1e6, c->loss[i], rtt);
         }
         /* --profile: 판정에 쓰는 지터·다운로드 값도 보여 준다 */
-        if (!test->json_output && test->profile) {
+        if (!quiet && test->profile) {
             if (test->bidirectional)
                 iperf_printf(test, "  down received %7.2f  loss %.2f%%  jitter up/down %.2f/%.2f ms\n",
                              c->down[i] / 1e6, c->down_loss[i], c->jitter[i], c->down_jitter[i]);
@@ -522,12 +910,17 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             c->verdict = (c->reason == REASON_DATA) ? VERDICT_HOLD : VERDICT_FAIL;
             break;
         }
+        if (search_live && i + 1 < SEARCH_RUNS)
+            search_draw(search_live, "WAIT");
     }
   done:
     if (c->verdict == VERDICT_PASS)
         c->median = median3(c->received, c->runs);
 
-    if (!test->json_output) {
+    if (search_live) {
+        search_live->completed++;
+        search_draw(search_live, search_verdict[c->verdict]);
+    } else if (!test->json_output) {
         if (c->verdict == VERDICT_PASS)
             iperf_printf(test, "  PASS  median received %.2f Mbit/s\n", c->median / 1e6);
         else if (c->reason == REASON_ERROR)
@@ -1005,8 +1398,8 @@ search_bound_ok(const struct search_cand *c)
            (c->verdict == VERDICT_FAIL && (c->reason == REASON_UP || c->reason == REASON_DOWN));
 }
 
-int
-iperf_search_run(struct iperf_test *test, int argc, char **argv)
+static int
+search_run_all(struct iperf_test *test, int argc, char **argv)
 {
     struct search_cand c[SEARCH_MAX_CANDS];
     int n = 0, i, best = -1, top_pass = -1, at_max;
@@ -1014,6 +1407,8 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
     double lo, hi;
 
     memset(c, 0, sizeof(c));
+    if (search_live)
+        search_live->candidates = c;
 
     /* 1. 후보: 상한의 25·50·75·100% */
     for (i = 1; i <= 4; i++) {
@@ -1065,6 +1460,12 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
      */
     at_max = (c[3].verdict == VERDICT_PASS);
 
+    /* --live: 마지막 화면(DONE)을 남기고 그 아래에 결과를 이어서 출력한다 */
+    if (search_live) {
+        search_live->best = best;
+        search_draw(search_live, "DONE");
+        iperf_printf(test, "\n");
+    }
     if (test->json_output)
         search_print_json(test, c, n, best, at_max);
     else if (test->profile)
@@ -1076,6 +1477,8 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
             snprintf(crit, sizeof(crit), "loss <= %g%%, RTT p95 <= %g ms", test->max_loss, test->max_rtt);
         else
             snprintf(crit, sizeof(crit), "loss <= %g%%", test->max_loss);
+        if (!search_live)
+            search_print_chart(test, c, n, best);
         if (best >= 0)
             iperf_printf(test, "Selected target %.2f Mbit/s; median received %.2f Mbit/s (%s)\n",
                          c[best].target / 1e6, c[best].median / 1e6, crit);
@@ -1087,4 +1490,27 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
     }
     iflush(test);
     return 0;
+}
+
+/*
+ *   탐색 진입점. --live면 화면 상태를 준비하고, 어떤 경로로 끝나든 search_live를 NULL로 되돌린다.
+ *   \033[2J : 화면 지우기 (탐색 시작 때 한 번)
+ */
+int
+iperf_search_run(struct iperf_test *test, int argc, char **argv)
+{
+    struct search_view live;
+    int rc;
+
+    if (test->live) {
+        memset(&live, 0, sizeof(live));
+        live.test = test;
+        live.best = -1;
+        live.color = search_use_color(test);
+        search_live = &live;
+        fputs("\033[2J", test->outfile);
+    }
+    rc = search_run_all(test, argc, argv);
+    search_live = NULL;
+    return rc;
 }

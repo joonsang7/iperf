@@ -1165,6 +1165,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         {"max-bitrate", required_argument, NULL, OPT_MAX_BITRATE},
         {"max-rtt", required_argument, NULL, OPT_MAX_RTT},
         {"profile", required_argument, NULL, OPT_PROFILE},
+        {"live", no_argument, NULL, OPT_LIVE},
         {"window", required_argument, NULL, 'w'},
         {"bind", required_argument, NULL, 'B'},
 #if defined(CAN_BIND_TO_DEVICE)
@@ -1548,6 +1549,10 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                     i_errno = IEPROFILE;
                     return -1;
                 }
+                client_flag = 1;
+                break;
+            case OPT_LIVE:
+                test->live = 1;
                 client_flag = 1;
                 break;
             case 'w':
@@ -2092,6 +2097,14 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
      *   bidirectional             : 두 방향 손실을 어떻게 판정할지 미정이라 우선 막음 (-R은 허용)
      *   오류 문구는 main()이 iperf_strerror()로 출력한다.
      */
+    /*
+     *   --live: --search 화면이라 --search 필수. 화면을 제자리에서 다시 그리므로(ANSI 제어 문자)
+     *   출력이 터미널일 때만. -J·--logfile·리다이렉션이면 결과 파일이 깨진다
+     */
+    if (test->live && (!test->search || test->json_output || test->logfile || !isatty(STDOUT_FILENO))) {
+        i_errno = IELIVE;
+        return -1;
+    }
     /* --profile은 탐색 프리셋이라 --search 필수 */
     if (test->profile && !test->search) {
         i_errno = IEPROFILE;
@@ -3686,6 +3699,7 @@ iperf_defaults(struct iperf_test *testp)
     testp->rtt_replies = 0;
     testp->probe = NULL;
     testp->profile = NULL;   /* --profile 없음 */
+    testp->live = 0;         /* --live 없음 */
     testp->settings->bitrate_limit = 0;
     testp->settings->bitrate_limit_interval = 5;
     testp->settings->bitrate_limit_stats_per_interval = 0;
@@ -4018,6 +4032,7 @@ iperf_reset_test(struct iperf_test *test)
     test->rtt_replies = 0;
     iperf_probe_discard(test);   /* 남은 프로브가 있으면 정리 (보통 cleanup_server에서 이미 정리됨) */
     test->profile = NULL;
+    test->live = 0;
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);

@@ -403,6 +403,7 @@ struct iperf_test
     int       rtt_replies;
     struct iperf_probe *probe;                  /* 실행 중인 RTT 프로브, 없으면 NULL */
     const struct search_profile *profile;       /* --profile 프리셋, 없으면 NULL */
+    int       live;                             /* --live: 탐색 중 실시간 화면, 0이면 꺼짐 */
     int	      verbose;                          /* -V option - verbose mode */
     int	      json_output;                      /* -J option - JSON output */
     int	      json_stream;                      /* --json-stream */
