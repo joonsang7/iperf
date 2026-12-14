@@ -1477,8 +1477,12 @@ search_run_all(struct iperf_test *test, int argc, char **argv)
             snprintf(crit, sizeof(crit), "loss <= %g%%, RTT p95 <= %g ms", test->max_loss, test->max_rtt);
         else
             snprintf(crit, sizeof(crit), "loss <= %g%%", test->max_loss);
-        if (!search_live)
-            search_print_chart(test, c, n, best);
+        /*
+         *   결과 막대 표는 --live 여부와 관계없이 출력한다.
+         *   --live    : 실시간 화면은 시험 순서·0.2초 속도라 후보별 최종 비교가 안 보임
+         *               → DONE 화면 아래에 이어서 출력 (화면이 위로 스크롤됨)
+         */
+        search_print_chart(test, c, n, best);
         if (best >= 0)
             iperf_printf(test, "Selected target %.2f Mbit/s; median received %.2f Mbit/s (%s)\n",
                          c[best].target / 1e6, c[best].median / 1e6, crit);
