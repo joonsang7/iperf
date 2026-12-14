@@ -8,8 +8,10 @@
  * 절차
  *   1. 후보      : --max-bitrate의 25·50·75·100%를 각 SEARCH_RUNS회 시험
  *   2. 경계 보강 : 합격 최고 속도와 그 위 불합격 속도 사이를 이분 탐색.
- *                  두 값의 차이가 상한의 5% 이하가 되면 멈춘다
- *                  (25%부터 실패하면 0~25% 사이를 탐색)
+ *                  두 값의 차이가 불합격 속도의 5% 이하가 되면 멈춘다
+ *                  (25%부터 실패하면 합격이 나올 때까지 반씩 내려간다.
+ *                   종료 기준이 경계 근처 속도에 비례하므로, 실제 한계가
+ *                   상한보다 훨씬 낮아도 같은 정밀도로 찾는다)
  *   3. 판정      : SEARCH_RUNS회 모두 아래 두 검사를 통과하면 PASS.
  *                  손실 검사   : receiver 손실 <= --max-loss
  *                  수신률 검사 : 수신 처리량 >= 송신률 × (1 − 손실률) × 0.95
@@ -34,9 +36,10 @@
 #include "cjson.h"
 
 #define SEARCH_RUNS       3     /* 후보 하나당 시험 횟수 */
-#define SEARCH_MAX_CANDS  12    /* 후보 4개 + 이분 탐색 여유 (보통 3단계면 끝남) */
+#define SEARCH_MAX_CANDS  24    /* 후보 4개 + 이분 탐색 여유 (보통 4단계면 끝남, 한계가 상한보다 훨씬 낮으면 더 필요) */
 #define SEARCH_RATE_TOL   0.05  /* 송신률·수신률 허용 오차 5% */
-#define SEARCH_STOP_FRAC  0.05  /* 이분 탐색 종료: 합격·불합격 차이 <= 상한의 5% */
+#define SEARCH_STOP_FRAC  0.05  /* 이분 탐색 종료: 합격·불합격 차이 <= 불합격 속도(hi)의 5% */
+#define SEARCH_MIN_BITRATE 100000.0 /* 합격이 없을 때 반씩 내려가는 하한 (100 Kbit/s). 더 낮으면 5초 시험의 패킷 수가 너무 적다 */
 #define SEARCH_PAUSE_SEC  1     /* 시험 사이 대기: 이전 시험의 큐·서버 정리가 끝나게 (RFC 2544도 대기 권장) */
 #define SEARCH_RETRIES    2     /* 시험 실패(연결 오류 등) 시 재시도 횟수 */
 #define SEARCH_STEAL_MAX  0.05  /* 시험 중 CPU steal 비율 상한. 50회 실험에서 5% 넘은 시험은 모두 손실 발생 */
@@ -373,6 +376,11 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
      *   lo : 합격한 가장 높은 속도 (없으면 0)
      *   hi : lo 바로 위 후보 (불합격 또는 보류). 100%까지 합격이면 탐색 불필요
      *   중간 속도가 합격하면 lo를, 아니면 hi를 끌어와 구간을 반씩 줄인다.
+     *   hi * SEARCH_STOP_FRAC : 종료 기준을 상한(max)이 아닌 hi에 비례하게 한다.
+     *                           상한 기준이면 --max-bitrate 1G, 실제 한계 2M일 때
+     *                           50M 단위에서 멈춰 합격 후보 없이 끝났다.
+     *   lo == 0               : 아직 합격 없음 → 중간값 = hi/2 (반씩 내려감).
+     *                           SEARCH_MIN_BITRATE 아래로는 내려가지 않는다.
      */
     for (i = 0; i < 4; i++)
         if (c[i].verdict == VERDICT_PASS)
@@ -380,7 +388,9 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
     if (top_pass < 3) {
         lo = (top_pass < 0) ? 0 : c[top_pass].target;
         hi = c[top_pass + 1].target;
-        while (hi - lo > max * SEARCH_STOP_FRAC && n < SEARCH_MAX_CANDS) {
+        while (hi - lo > hi * SEARCH_STOP_FRAC && n < SEARCH_MAX_CANDS) {
+            if (lo == 0 && hi / 2 < SEARCH_MIN_BITRATE)
+                break;
             c[n].target = (lo + hi) / 2;
             if (search_test_cand(test, argc, argv, &c[n]) < 0)
                 return -1;
