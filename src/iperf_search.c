@@ -14,7 +14,7 @@
  *                   상한보다 훨씬 낮아도 같은 정밀도로 찾는다)
  *   3. 판정      : SEARCH_RUNS회 모두 아래 두 검사를 통과하면 PASS.
  *                  손실 검사   : receiver 손실 <= --max-loss
- *                  수신률 검사 : 수신 처리량 >= 송신률 × (1 − 손실률) × 0.95
+ *                  수신률 검사 : 수신 처리량 >= 송신률 × (1 − 손실률) × 0.98
  *                  실제 송신률이 목표의 ±5% 밖이면 HOLD (속도를 못 냈으니 판정 보류)
  *                  시험 중 CPU steal이 5%를 넘으면 그 시험을 최대 2번 다시 하고,
  *                  그래도 높으면 HOLD (VM이 멈췄다 몰아 보내 손실이 생길 수 있어 판정 보류)
@@ -37,7 +37,16 @@
 
 #define SEARCH_RUNS       3     /* 후보 하나당 시험 횟수 */
 #define SEARCH_MAX_CANDS  24    /* 후보 4개 + 이분 탐색 여유 (보통 4단계면 끝남, 한계가 상한보다 훨씬 낮으면 더 필요) */
-#define SEARCH_RATE_TOL   0.05  /* 송신률·수신률 허용 오차 5% */
+#define SEARCH_RATE_TOL   0.05  /* 송신률 허용 오차 5% (목표 속도를 냈는지) */
+/*
+ *   SEARCH_RECV_TOL : 수신률 허용 오차 2%. 놓칠 수 있는 과부하 크기와 같다
+ *                     (5%면 큰 큐에서 실제 한계보다 3% 높은 속도가 통과했다).
+ *   주의            : 정상 속도도 받는 쪽 측정 구간이 조금 길어 수신률이 낮게 나온다.
+ *                     기본 5초 시험은 받은/보낸 약 0.998이라 여유가 있지만,
+ *                     -t 2 이하로 직접 주면 실제 네트워크에서 약 0.96까지 내려가
+ *                     정상 속도가 FAIL (rate)로 나올 수 있다 (12/12 측정).
+ */
+#define SEARCH_RECV_TOL   0.02
 #define SEARCH_STOP_FRAC  0.05  /* 이분 탐색 종료: 합격·불합격 차이 <= 불합격 속도(hi)의 5% */
 #define SEARCH_MIN_BITRATE 100000.0 /* 합격이 없을 때 반씩 내려가는 하한 (100 Kbit/s). 더 낮으면 5초 시험의 패킷 수가 너무 적다 */
 #define SEARCH_PAUSE_SEC  1     /* 시험 사이 대기: 이전 시험의 큐·서버 정리가 끝나게 (RFC 2544도 대기 권장) */
@@ -270,10 +279,10 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
         }
         /*
          *   수신률 검사: 손실이 p%면 수신은 송신 × (1 − p/100) 근처여야 정상.
-         *   그보다 5% 넘게 모자라면, 버려지지 않은 초과분이 병목 큐에 쌓여
+         *   그보다 2%(SEARCH_RECV_TOL) 넘게 모자라면, 버려지지 않은 초과분이 병목 큐에 쌓여
          *   늦게 도착했다는 뜻이다 (짧은 시험에서 손실 0%로 보이는 오판정 방지).
          */
-        if (c->received[i] < c->sent[i] * (1 - c->loss[i] / 100) * (1 - SEARCH_RATE_TOL)) {
+        if (c->received[i] < c->sent[i] * (1 - c->loss[i] / 100) * (1 - SEARCH_RECV_TOL)) {
             c->verdict = VERDICT_FAIL;
             c->reason = REASON_RATE;
             break;
@@ -289,7 +298,7 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             iperf_printf(test, "  FAIL  loss %.2f%% > %g%% (loss)\n", c->loss[c->runs - 1], test->max_loss);
         else if (c->reason == REASON_RATE)
             iperf_printf(test, "  FAIL  received %.2f Mbit/s, below sent minus loss by more than %d%% (rate)\n",
-                         c->received[c->runs - 1] / 1e6, (int) (SEARCH_RATE_TOL * 100));
+                         c->received[c->runs - 1] / 1e6, (int) (SEARCH_RECV_TOL * 100));
         else if (c->reason == REASON_STEAL)
             iperf_printf(test, "  HOLD  CPU steal %.1f%% > %d%% in every attempt (steal)\n",
                          c->steal[c->runs - 1] * 100, (int) (SEARCH_STEAL_MAX * 100));
