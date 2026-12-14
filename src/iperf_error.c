@@ -225,7 +225,7 @@ iperf_strerror(int int_errno)
             snprintf(errstr, len, "--search requires both --max-loss and --max-bitrate");
             break;
         case IESEARCHONLY:
-            snprintf(errstr, len, "--max-loss and --max-bitrate require --search");
+            snprintf(errstr, len, "--max-loss, --max-bitrate and --max-rtt require --search");
             break;
         case IESEARCHBITRATE:
             snprintf(errstr, len, "--search cannot be used with -b (use --max-bitrate to set the upper limit)");
@@ -235,6 +235,12 @@ iperf_strerror(int int_errno)
             break;
         case IESEARCHBIDIR:
             snprintf(errstr, len, "--search cannot be used with --bidir");
+            break;
+        case IERTTPROBE:
+            snprintf(errstr, len, "--max-rtt: no RTT probe replies (server may not support --max-rtt, or UDP server port + 1 is blocked)");
+            break;
+        case IEMAXRTT:
+            snprintf(errstr, len, "--max-rtt must be a number of milliseconds greater than 0 and at most %d", SEARCH_MAX_RTT_MS);
             break;
         case IESETCLIENTAUTH:
             snprintf(errstr, len, "you must specify a username, password, and path to a valid RSA public key");

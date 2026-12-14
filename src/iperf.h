@@ -301,6 +301,8 @@ enum debug_level {
 };
 
 
+struct iperf_probe;   /* --max-rtt RTT 프로브 상태 (iperf_probe.c) */
+
 struct iperf_test
 {
     pthread_mutex_t print_mutex;
@@ -366,6 +368,21 @@ struct iperf_test
      */
     int       search;                           /* --search */
     iperf_size_t max_bitrate;                   /* --max-bitrate, bits/sec; 0 = off */
+    /*
+     *   max_rtt : 탐색 합격 기준 RTT p95 (ms). 0도 의미가 없어서 음수(-1) = 옵션 안 씀
+     */
+    double    max_rtt;                          /* --max-rtt, ms; negative = off */
+    /*
+     *   RTT 프로브 결과 (--max-rtt, 클라이언트 측). 프로브 코드가 시험 1회가 끝날 때 채우고,
+     *   --search 판정은 iperf_get_test_rtt_*()로 읽기만 한다 (두 기능의 접점).
+     *   rtt_p95      : 부하 중 RTT p95 (ms). 측정 못 했거나 응답이 판정하기에 모자라면 -1
+     *   rtt_idle_p95 : 부하 전(무부하) RTT p95 (ms). 없으면 -1
+     *   rtt_replies  : 부하 중 받은 프로브 응답 수. 0이면 서버가 응답을 안 함(구버전 서버, 포트 막힘)
+     */
+    double    rtt_p95;
+    double    rtt_idle_p95;
+    int       rtt_replies;
+    struct iperf_probe *probe;                  /* 실행 중인 RTT 프로브, 없으면 NULL */
     int	      verbose;                          /* -V option - verbose mode */
     int	      json_output;                      /* -J option - JSON output */
     int	      json_stream;                      /* --json-stream */
@@ -469,6 +486,11 @@ struct iperf_test
  *   5초: 수신/송신 비율 0.998, 탐색 결과가 10초 시험에서도 합격
  */
 #define SEARCH_DURATION 5
+/*
+ *   --max-rtt 상한 (ms). 10초보다 큰 RTT 기준은 실시간 서비스 판정에 의미가 없고,
+ *   프로브 응답 대기 시간을 무한정 늘리지 않으려고 막는다.
+ */
+#define SEARCH_MAX_RTT_MS 10000
 
 #define SEC_TO_NS 1000000000LL	/* too big for enum/const on some platforms */
 #define MAX_RESULT_STRING 4096

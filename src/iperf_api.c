@@ -93,6 +93,7 @@
 #include <openssl/err.h>
 #include "iperf_auth.h"
 #endif /* HAVE_SSL */
+#include "iperf_probe.h"
 
 /* Forwards. */
 static int send_parameters(struct iperf_test *test);
@@ -231,6 +232,28 @@ int
 iperf_get_test_bidirectional(struct iperf_test *ipt)
 {
     return ipt->bidirectional;
+}
+
+/*
+ *   RTT 프로브 결과 getter (--max-rtt). 값의 뜻은 iperf.h의 rtt_p95 설명 참고.
+ *   프로브가 없거나 측정 못 했으면 기본값(-1, -1, 0)이 그대로 return된다.
+ */
+double
+iperf_get_test_rtt_p95(struct iperf_test *ipt)
+{
+    return ipt->rtt_p95;
+}
+
+double
+iperf_get_test_rtt_idle_p95(struct iperf_test *ipt)
+{
+    return ipt->rtt_idle_p95;
+}
+
+int
+iperf_get_test_rtt_replies(struct iperf_test *ipt)
+{
+    return ipt->rtt_replies;
 }
 
 int
@@ -1139,6 +1162,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
          */
         {"search", no_argument, NULL, OPT_SEARCH},
         {"max-bitrate", required_argument, NULL, OPT_MAX_BITRATE},
+        {"max-rtt", required_argument, NULL, OPT_MAX_RTT},
         {"window", required_argument, NULL, 'w'},
         {"bind", required_argument, NULL, 'B'},
 #if defined(CAN_BIND_TO_DEVICE)
@@ -1496,6 +1520,22 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                     return -1;
                 }
                 test->max_bitrate = (iperf_size_t) v;
+                client_flag = 1;
+                break;
+            }
+            case OPT_MAX_RTT: {
+                /*
+                 *   strtod  : 문자열 → double. 소수 ms(예: 0.5)도 받음
+                 *   검사    : 숫자가 아님, 뒤에 글자 남음, inf/nan, 0 이하, 상한 초과 → IEMAXRTT
+                 *   --search 없이 쓴 경우는 모든 옵션을 읽은 뒤 IESEARCHONLY로 막는다.
+                 */
+                char *end;
+                double v = strtod(optarg, &end);
+                if (end == optarg || *end != '\0' || !isfinite(v) || v <= 0 || v > SEARCH_MAX_RTT_MS) {
+                    i_errno = IEMAXRTT;
+                    return -1;
+                }
+                test->max_rtt = v;
                 client_flag = 1;
                 break;
             }
@@ -2033,12 +2073,13 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
     /*
      *   --search 옵션 조합 검사. 옵션 순서와 무관하게 판단하려고 모든 옵션을 읽은 뒤 한다.
      *   --max-loss, --max-bitrate : 탐색의 기준·범위라서 --search 없이는 의미 없음
+     *   --max-rtt                 : 탐색의 기준이라 --search 필수. --search 안에서는 생략 가능
      *   -u                        : 손실률 기준은 UDP에만 있음 (TCP는 재전송)
      *   rate_flag                 : -b를 썼으면 1. -b("이 속도로 보내라")는 탐색과 충돌
      *   bidirectional             : 두 방향 손실을 어떻게 판정할지 미정이라 우선 막음 (-R은 허용)
      *   오류 문구는 main()이 iperf_strerror()로 출력한다.
      */
-    if (!test->search && (test->max_loss >= 0 || test->max_bitrate > 0)) {
+    if (!test->search && (test->max_loss >= 0 || test->max_bitrate > 0 || test->max_rtt >= 0)) {
         i_errno = IESEARCHONLY;
         return -1;
     }
@@ -2557,6 +2598,12 @@ send_parameters(struct iperf_test *test)
 	 */
 	if (test->max_loss >= 0)
 	    cJSON_AddNumberToObject(j, "max_loss", test->max_loss);
+	/*
+	 *   --max-rtt 값도 옵션을 썼을 때만 보낸다.
+	 *   서버는 이 key가 있으면 그 시험 동안만 RTT 프로브 응답을 켠다 (프로브 구현 예정).
+	 */
+	if (test->max_rtt >= 0)
+	    cJSON_AddNumberToObject(j, "max_rtt", test->max_rtt);
 #if defined(HAVE_IPPROTO_MPTCP)
 	if (test->mptcp)
 	    cJSON_AddTrueToObject(j, "mptcp");
@@ -2751,6 +2798,9 @@ get_parameters(struct iperf_test *test)
          */
         if ((j_p = iperf_cJSON_GetObjectItemType(j, "max_loss", cJSON_Number)) != NULL)
             test->max_loss = j_p->valuedouble;
+        /* --max-rtt : 없으면 -1(꺼짐) 유지. key는 send_parameters와 같아야 한다 */
+        if ((j_p = iperf_cJSON_GetObjectItemType(j, "max_rtt", cJSON_Number)) != NULL)
+            test->max_rtt = j_p->valuedouble;
 #if defined(HAVE_IPPROTO_MPTCP)
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "mptcp", cJSON_True)) != NULL)
 	    test->mptcp = 1;
@@ -3588,6 +3638,12 @@ iperf_defaults(struct iperf_test *testp)
     /* --search, --max-bitrate 기본값: 둘 다 꺼짐 */
     testp->search = 0;
     testp->max_bitrate = 0;
+    testp->max_rtt = -1;   /* --max-rtt 꺼짐 */
+    /* RTT 프로브 결과: 아직 측정 안 함 */
+    testp->rtt_p95 = -1;
+    testp->rtt_idle_p95 = -1;
+    testp->rtt_replies = 0;
+    testp->probe = NULL;
     testp->settings->bitrate_limit = 0;
     testp->settings->bitrate_limit_interval = 5;
     testp->settings->bitrate_limit_stats_per_interval = 0;
@@ -3693,6 +3749,8 @@ iperf_free_test(struct iperf_test *test)
 {
     struct protocol *prot;
     struct iperf_stream *sp;
+
+    iperf_probe_discard(test);   /* --max-rtt 프로브가 남아 있으면 thread 종료 */
 
     /* Free streams */
     while (!SLIST_EMPTY(&test->streams)) {
@@ -3912,6 +3970,11 @@ iperf_reset_test(struct iperf_test *test)
     /* --search, --max-bitrate도 이전 시험 값이 남지 않게 초기화 */
     test->search = 0;
     test->max_bitrate = 0;
+    test->max_rtt = -1;
+    test->rtt_p95 = -1;
+    test->rtt_idle_p95 = -1;
+    test->rtt_replies = 0;
+    iperf_probe_discard(test);   /* 남은 프로브가 있으면 정리 (보통 cleanup_server에서 이미 정리됨) */
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);
