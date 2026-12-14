@@ -93,6 +93,7 @@
 #include <openssl/err.h>
 #include "iperf_auth.h"
 #endif /* HAVE_SSL */
+#include "iperf_probe.h"
 
 /* Forwards. */
 static int send_parameters(struct iperf_test *test);
@@ -3642,6 +3643,7 @@ iperf_defaults(struct iperf_test *testp)
     testp->rtt_p95 = -1;
     testp->rtt_idle_p95 = -1;
     testp->rtt_replies = 0;
+    testp->probe = NULL;
     testp->settings->bitrate_limit = 0;
     testp->settings->bitrate_limit_interval = 5;
     testp->settings->bitrate_limit_stats_per_interval = 0;
@@ -3747,6 +3749,8 @@ iperf_free_test(struct iperf_test *test)
 {
     struct protocol *prot;
     struct iperf_stream *sp;
+
+    iperf_probe_discard(test);   /* --max-rtt 프로브가 남아 있으면 thread 종료 */
 
     /* Free streams */
     while (!SLIST_EMPTY(&test->streams)) {
@@ -3970,6 +3974,7 @@ iperf_reset_test(struct iperf_test *test)
     test->rtt_p95 = -1;
     test->rtt_idle_p95 = -1;
     test->rtt_replies = 0;
+    iperf_probe_discard(test);   /* 남은 프로브가 있으면 정리 (보통 cleanup_server에서 이미 정리됨) */
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);

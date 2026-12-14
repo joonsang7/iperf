@@ -54,6 +54,7 @@
 #include "iperf_util.h"
 #include "timer.h"
 #include "iperf_time.h"
+#include "iperf_probe.h"
 #include "net.h"
 #include "units.h"
 #include "iperf_util.h"
@@ -206,6 +207,8 @@ iperf_accept(struct iperf_test *test)
             goto error_handling;
         if (iperf_exchange_parameters(test) < 0)
             goto error_handling;
+        /* --max-rtt를 쓴 클라이언트면 이 시험 동안만 RTT 프로브 응답 포트(서버 포트 + 1)를 연다 */
+        iperf_probe_server_start(test);
         if (test->server_affinity != -1) {
             if (iperf_setaffinity(test, test->server_affinity) != 0)
                 goto error_handling;
@@ -482,6 +485,9 @@ cleanup_server(struct iperf_test *test)
             }
         }
     }
+
+    /* --max-rtt 프로브 응답 thread 종료, 포트 닫기 */
+    iperf_probe_discard(test);
 
     /* Cancel outstanding threads */
     int i_errno_save = i_errno;

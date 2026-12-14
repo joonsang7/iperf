@@ -43,6 +43,7 @@
 #include "iperf_util.h"
 #include "iperf_locale.h"
 #include "iperf_time.h"
+#include "iperf_probe.h"
 #include "net.h"
 #include "timer.h"
 
@@ -380,6 +381,8 @@ iperf_handle_message_client(struct iperf_test *test)
 		    return -1;
             break;
         case TEST_RUNNING:
+            /* --max-rtt: 부하가 시작되는 시점부터 RTT 프로브 송신 (옵션 없으면 아무것도 안 함) */
+            iperf_probe_client_start(test);
             break;
         case EXCHANGE_RESULTS:
             if (iperf_exchange_results(test) < 0)
@@ -845,6 +848,9 @@ iperf_run_client(struct iperf_test * test)
                     iperf_printf(test, "Sender threads stopped\n");
                 }
 
+		/* --max-rtt: 부하가 끝났으니 프로브 송신만 멈춤 (응답 대기는 아래 결과 교환 뒤) */
+		iperf_probe_client_end_load(test);
+
 		/* Yes, done!  Send TEST_END. */
 		test->done = 1;
 		cpu_util(test->cpu_util);
@@ -886,6 +892,9 @@ iperf_run_client(struct iperf_test * test)
         iperf_printf(test, "Receiver threads stopped\n");
     }
 
+    /* --max-rtt: 남은 응답을 기한까지 기다리고 결과(rtt_p95, rtt_replies)를 채운다 */
+    iperf_probe_client_stop(test);
+
     if (test->json_output) {
 	if (iperf_json_finish(test) < 0)
 	    return -1;
@@ -899,6 +908,7 @@ iperf_run_client(struct iperf_test * test)
     return 0;
 
   cleanup_and_fail:
+    iperf_probe_discard(test);   /* --max-rtt 프로브 thread 정리 */
     /* Cancel all outstanding threads */
     i_errno_save = i_errno;
     SLIST_FOREACH(sp, &test->streams, streams) {

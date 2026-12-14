@@ -301,6 +301,8 @@ enum debug_level {
 };
 
 
+struct iperf_probe;   /* --max-rtt RTT 프로브 상태 (iperf_probe.c) */
+
 struct iperf_test
 {
     pthread_mutex_t print_mutex;
@@ -380,6 +382,7 @@ struct iperf_test
     double    rtt_p95;
     double    rtt_idle_p95;
     int       rtt_replies;
+    struct iperf_probe *probe;                  /* 실행 중인 RTT 프로브, 없으면 NULL */
     int	      verbose;                          /* -V option - verbose mode */
     int	      json_output;                      /* -J option - JSON output */
     int	      json_stream;                      /* --json-stream */
