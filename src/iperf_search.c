@@ -15,6 +15,8 @@
  *   3. 판정      : SEARCH_RUNS회 모두 아래 두 검사를 통과하면 PASS.
  *                  손실 검사   : receiver 손실 <= --max-loss
  *                  수신률 검사 : 수신 처리량 >= 송신률 × (1 − 손실률) × 0.98
+ *                  RTT 검사    : --max-rtt를 줬을 때만. 부하 중 RTT p95 <= --max-rtt
+ *                                (프로브 응답이 모자라면 HOLD, 하나도 없으면 탐색 오류)
  *                  실제 송신률이 목표의 ±5% 밖이면 HOLD (속도를 못 냈으니 판정 보류)
  *                  시험 중 CPU steal이 5%를 넘으면 그 시험을 최대 2번 다시 하고,
  *                  그래도 높으면 HOLD (VM이 멈췄다 몰아 보내 손실이 생길 수 있어 판정 보류)
@@ -60,8 +62,9 @@ enum { VERDICT_PASS, VERDICT_FAIL, VERDICT_HOLD };
  *   loss  : 손실률 초과 (FAIL)
  *   rate  : 손실로 설명 안 되게 수신이 모자람, 큐에 쌓임 (FAIL)
  *   steal : 시험 중 VM이 CPU를 빼앗겨 측정을 믿을 수 없음 (HOLD)
+ *   rtt   : 부하 중 RTT p95 초과 (FAIL), 또는 프로브 응답이 모자라 판정 불가 (HOLD)
  */
-enum { REASON_NONE, REASON_LOSS, REASON_RATE, REASON_STEAL };
+enum { REASON_NONE, REASON_LOSS, REASON_RATE, REASON_STEAL, REASON_RTT };
 
 /*
  *   후보 속도 하나의 시험 결과
@@ -72,6 +75,8 @@ enum { REASON_NONE, REASON_LOSS, REASON_RATE, REASON_STEAL };
  *   loss     : 시험별 receiver 손실률 (%)
  *   verdict  : PASS / FAIL / HOLD
  *   steal    : 시험별 CPU steal 비율 (0~1, 읽을 수 없으면 0)
+ *   rtt      : 시험별 부하 중 RTT p95 (ms, --max-rtt 없거나 측정 못 했으면 -1)
+ *   replies  : 시험별 RTT 프로브 응답 수
  *   reason   : FAIL·HOLD 이유 (REASON_LOSS / REASON_RATE / REASON_STEAL)
  *   median   : received의 중앙값 (PASS일 때만 의미 있음)
  */
@@ -82,6 +87,8 @@ struct search_cand {
     double received[SEARCH_RUNS];
     double loss[SEARCH_RUNS];
     double steal[SEARCH_RUNS];
+    double rtt[SEARCH_RUNS];
+    int    replies[SEARCH_RUNS];
     int    verdict;
     int    reason;
     double median;
@@ -119,11 +126,13 @@ median3(const double *v, int n)
  *   argc, argv : main()이 받은 명령줄 그대로
  *   sent, received, loss : 출력. iperf 자체 JSON 요약(end.sum_sent / sum_received)에서 읽는다.
  *                  sum_received는 수신 측 값이라 -R이어도 손실 기준이 맞다.
+ *   rtt, replies : 출력. 프로브 결과(iperf_get_test_rtt_p95/replies). test를 free하기 전에 읽는다.
  *   return : 성공 0, 실패 -1 (i_errno 설정)
  */
 static int
 search_run_once(int argc, char **argv, double target,
-                double *sent, double *received, double *loss)
+                double *sent, double *received, double *loss,
+                double *rtt, int *replies)
 {
     struct iperf_test *t;
     cJSON *top, *end, *s, *r, *v;
@@ -145,6 +154,8 @@ search_run_once(int argc, char **argv, double target,
 
     if (iperf_run_client(t) < 0)
         goto out;
+    *rtt = iperf_get_test_rtt_p95(t);
+    *replies = iperf_get_test_rtt_replies(t);
 
     top = cJSON_Parse(t->json_output_string ? t->json_output_string : "");
     end = top ? cJSON_GetObjectItem(top, "end") : NULL;
@@ -209,7 +220,8 @@ search_cpu_ticks(unsigned long long *steal, unsigned long long *total)
  */
 static int
 search_run_retry(struct iperf_test *test, int argc, char **argv, double target,
-                 double *sent, double *received, double *loss, double *steal)
+                 double *sent, double *received, double *loss, double *steal,
+                 double *rtt, int *replies)
 {
     static int first = 1;
     int attempt, have;
@@ -221,7 +233,7 @@ search_run_retry(struct iperf_test *test, int argc, char **argv, double target,
         first = 0;
         /* steal은 대기 시간을 빼고 시험 구간만 잰다 */
         have = (search_cpu_ticks(&st0, &tot0) == 0);
-        if (search_run_once(argc, argv, target, sent, received, loss) == 0) {
+        if (search_run_once(argc, argv, target, sent, received, loss, rtt, replies) == 0) {
             *steal = 0;
             if (have && search_cpu_ticks(&st1, &tot1) == 0 && tot1 > tot0)
                 *steal = (double) (st1 - st0) / (double) (tot1 - tot0);
@@ -248,7 +260,8 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
         /* steal이 높았던 시험은 결과를 버리고 SEARCH_STEAL_RETRIES번까지 다시 한다 */
         for (s = 0; ; s++) {
             if (search_run_retry(test, argc, argv, c->target, &c->sent[i],
-                                 &c->received[i], &c->loss[i], &c->steal[i]) < 0)
+                                 &c->received[i], &c->loss[i], &c->steal[i],
+                                 &c->rtt[i], &c->replies[i]) < 0)
                 return -1;
             if (c->steal[i] <= SEARCH_STEAL_MAX || s >= SEARCH_STEAL_RETRIES)
                 break;
@@ -258,10 +271,30 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
                              (int) (SEARCH_STEAL_MAX * 100));
         }
         c->runs = i + 1;
-        if (!test->json_output)
+        /* --max-rtt를 안 쓰면 출력은 원래 형식 그대로 */
+        if (!test->json_output && test->max_rtt < 0)
             iperf_printf(test, "target %7.2f Mbit/s  %d/%d  sent %7.2f  received %7.2f  loss %.2f%%\n",
                          c->target / 1e6, i + 1, SEARCH_RUNS,
                          c->sent[i] / 1e6, c->received[i] / 1e6, c->loss[i]);
+        else if (!test->json_output) {
+            char rtt[32];   /* 측정 못 했으면 "N/A" */
+            if (c->rtt[i] < 0)
+                snprintf(rtt, sizeof(rtt), "N/A");
+            else
+                snprintf(rtt, sizeof(rtt), "%.2f ms", c->rtt[i]);
+            iperf_printf(test, "target %7.2f Mbit/s  %d/%d  sent %7.2f  received %7.2f  loss %.2f%%  rtt p95 %s\n",
+                         c->target / 1e6, i + 1, SEARCH_RUNS,
+                         c->sent[i] / 1e6, c->received[i] / 1e6, c->loss[i], rtt);
+        }
+        /*
+         *   응답 0 = 서버가 프로브에 응답하지 않음 (구버전 서버, UDP 포트 막힘).
+         *   다른 속도에서도 같으므로 후보를 넘기지 않고 탐색 전체를 멈춘다.
+         */
+        if (test->max_rtt >= 0 && c->replies[i] == 0) {
+            iflush(test);   /* 위 시험 줄이 오류 문구보다 먼저 나오게 */
+            i_errno = IERTTPROBE;
+            return -1;
+        }
         if (c->sent[i] < c->target * (1 - SEARCH_RATE_TOL) ||
             c->sent[i] > c->target * (1 + SEARCH_RATE_TOL)) {
             c->verdict = VERDICT_HOLD;
@@ -287,6 +320,21 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             c->reason = REASON_RATE;
             break;
         }
+        /*
+         *   RTT 검사 (--max-rtt를 줬을 때만): 큰 큐는 넘친 패킷을 버리지 않고 쌓아
+         *   손실·수신률이 정상이어도 지연이 커진다. 실시간 서비스가 끊기는 원인이라 따로 본다.
+         *   rtt < 0 : 응답이 일부만 와서 p95를 믿을 수 없음 → 판정 보류
+         */
+        if (test->max_rtt >= 0 && c->rtt[i] < 0) {
+            c->verdict = VERDICT_HOLD;
+            c->reason = REASON_RTT;
+            break;
+        }
+        if (test->max_rtt >= 0 && c->rtt[i] > test->max_rtt) {
+            c->verdict = VERDICT_FAIL;
+            c->reason = REASON_RTT;
+            break;
+        }
     }
     if (c->verdict == VERDICT_PASS)
         c->median = median3(c->received, c->runs);
@@ -299,6 +347,10 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
         else if (c->reason == REASON_RATE)
             iperf_printf(test, "  FAIL  received %.2f Mbit/s, below sent minus loss by more than %d%% (rate)\n",
                          c->received[c->runs - 1] / 1e6, (int) (SEARCH_RECV_TOL * 100));
+        else if (c->verdict == VERDICT_FAIL && c->reason == REASON_RTT)
+            iperf_printf(test, "  FAIL  RTT p95 %.2f ms > %g ms (rtt)\n", c->rtt[c->runs - 1], test->max_rtt);
+        else if (c->reason == REASON_RTT)
+            iperf_printf(test, "  HOLD  too few RTT probe replies (%d) to judge RTT (rtt)\n", c->replies[c->runs - 1]);
         else if (c->reason == REASON_STEAL)
             iperf_printf(test, "  HOLD  CPU steal %.1f%% > %d%% in every attempt (steal)\n",
                          c->steal[c->runs - 1] * 100, (int) (SEARCH_STEAL_MAX * 100));
@@ -324,20 +376,32 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
 
     cJSON_AddNumberToObject(srch, "max_loss", test->max_loss);
     cJSON_AddNumberToObject(srch, "max_bitrate", (double) test->max_bitrate);
+    if (test->max_rtt >= 0)
+        cJSON_AddNumberToObject(srch, "max_rtt", test->max_rtt);
     for (i = 0; i < n; i++) {
         cJSON *jc = cJSON_CreateObject(), *runs = cJSON_CreateArray();
         cJSON_AddNumberToObject(jc, "target_bits_per_second", c[i].target);
         cJSON_AddStringToObject(jc, "verdict", names[c[i].verdict]);
         if (c[i].verdict == VERDICT_FAIL)
-            cJSON_AddStringToObject(jc, "fail_reason", c[i].reason == REASON_LOSS ? "loss" : "rate");
+            cJSON_AddStringToObject(jc, "fail_reason", c[i].reason == REASON_LOSS ? "loss" :
+                                    c[i].reason == REASON_RTT ? "rtt" : "rate");
         if (c[i].verdict == VERDICT_HOLD)
-            cJSON_AddStringToObject(jc, "hold_reason", c[i].reason == REASON_STEAL ? "steal" : "sent_rate");
+            cJSON_AddStringToObject(jc, "hold_reason", c[i].reason == REASON_STEAL ? "steal" :
+                                    c[i].reason == REASON_RTT ? "rtt" : "sent_rate");
         for (k = 0; k < c[i].runs; k++) {
             cJSON *jr = cJSON_CreateObject();
             cJSON_AddNumberToObject(jr, "sent_bits_per_second", c[i].sent[k]);
             cJSON_AddNumberToObject(jr, "received_bits_per_second", c[i].received[k]);
             cJSON_AddNumberToObject(jr, "lost_percent", c[i].loss[k]);
             cJSON_AddNumberToObject(jr, "steal_percent", c[i].steal[k] * 100);
+            /* RTT는 --max-rtt를 썼을 때만 (측정 못 했으면 null) */
+            if (test->max_rtt >= 0) {
+                if (c[i].rtt[k] >= 0)
+                    cJSON_AddNumberToObject(jr, "rtt_p95_ms", c[i].rtt[k]);
+                else
+                    cJSON_AddNullToObject(jr, "rtt_p95_ms");
+                cJSON_AddNumberToObject(jr, "rtt_replies", c[i].replies[k]);
+            }
             cJSON_AddItemToArray(runs, jr);
         }
         cJSON_AddItemToObject(jc, "runs", runs);
@@ -425,12 +489,17 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
     if (test->json_output)
         search_print_json(test, c, n, best, at_max);
     else {
-        if (best >= 0)
-            iperf_printf(test, "Selected target %.2f Mbit/s; median received %.2f Mbit/s (loss <= %g%%)\n",
-                         c[best].target / 1e6, c[best].median / 1e6, test->max_loss);
+        /* 기준 설명: --max-rtt를 안 쓰면 원래 문구 그대로 */
+        char crit[64];
+        if (test->max_rtt >= 0)
+            snprintf(crit, sizeof(crit), "loss <= %g%%, RTT p95 <= %g ms", test->max_loss, test->max_rtt);
         else
-            iperf_printf(test, "No bitrate up to %.2f Mbit/s met loss <= %g%%\n",
-                         max / 1e6, test->max_loss);
+            snprintf(crit, sizeof(crit), "loss <= %g%%", test->max_loss);
+        if (best >= 0)
+            iperf_printf(test, "Selected target %.2f Mbit/s; median received %.2f Mbit/s (%s)\n",
+                         c[best].target / 1e6, c[best].median / 1e6, crit);
+        else
+            iperf_printf(test, "No bitrate up to %.2f Mbit/s met %s\n", max / 1e6, crit);
         if (at_max)
             iperf_printf(test, "Note: --max-bitrate %.2f Mbit/s passed; the limit may be higher. "
                          "Rerun with a larger --max-bitrate\n", max / 1e6);

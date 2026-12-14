@@ -370,6 +370,16 @@ struct iperf_test
      *   max_rtt : 탐색 합격 기준 RTT p95 (ms). 0도 의미가 없어서 음수(-1) = 옵션 안 씀
      */
     double    max_rtt;                          /* --max-rtt, ms; negative = off */
+    /*
+     *   RTT 프로브 결과 (--max-rtt, 클라이언트 측). 프로브 코드가 시험 1회가 끝날 때 채우고,
+     *   --search 판정은 iperf_get_test_rtt_*()로 읽기만 한다 (두 기능의 접점).
+     *   rtt_p95      : 부하 중 RTT p95 (ms). 측정 못 했거나 응답이 판정하기에 모자라면 -1
+     *   rtt_idle_p95 : 부하 전(무부하) RTT p95 (ms). 없으면 -1
+     *   rtt_replies  : 부하 중 받은 프로브 응답 수. 0이면 서버가 응답을 안 함(구버전 서버, 포트 막힘)
+     */
+    double    rtt_p95;
+    double    rtt_idle_p95;
+    int       rtt_replies;
     int	      verbose;                          /* -V option - verbose mode */
     int	      json_output;                      /* -J option - JSON output */
     int	      json_stream;                      /* --json-stream */

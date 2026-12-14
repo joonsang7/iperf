@@ -233,6 +233,28 @@ iperf_get_test_bidirectional(struct iperf_test *ipt)
     return ipt->bidirectional;
 }
 
+/*
+ *   RTT 프로브 결과 getter (--max-rtt). 값의 뜻은 iperf.h의 rtt_p95 설명 참고.
+ *   프로브가 없거나 측정 못 했으면 기본값(-1, -1, 0)이 그대로 return된다.
+ */
+double
+iperf_get_test_rtt_p95(struct iperf_test *ipt)
+{
+    return ipt->rtt_p95;
+}
+
+double
+iperf_get_test_rtt_idle_p95(struct iperf_test *ipt)
+{
+    return ipt->rtt_idle_p95;
+}
+
+int
+iperf_get_test_rtt_replies(struct iperf_test *ipt)
+{
+    return ipt->rtt_replies;
+}
+
 int
 iperf_get_test_blksize(struct iperf_test *ipt)
 {
@@ -3616,6 +3638,10 @@ iperf_defaults(struct iperf_test *testp)
     testp->search = 0;
     testp->max_bitrate = 0;
     testp->max_rtt = -1;   /* --max-rtt 꺼짐 */
+    /* RTT 프로브 결과: 아직 측정 안 함 */
+    testp->rtt_p95 = -1;
+    testp->rtt_idle_p95 = -1;
+    testp->rtt_replies = 0;
     testp->settings->bitrate_limit = 0;
     testp->settings->bitrate_limit_interval = 5;
     testp->settings->bitrate_limit_stats_per_interval = 0;
@@ -3941,6 +3967,9 @@ iperf_reset_test(struct iperf_test *test)
     test->search = 0;
     test->max_bitrate = 0;
     test->max_rtt = -1;
+    test->rtt_p95 = -1;
+    test->rtt_idle_p95 = -1;
+    test->rtt_replies = 0;
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);

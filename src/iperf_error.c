@@ -236,6 +236,9 @@ iperf_strerror(int int_errno)
         case IESEARCHBIDIR:
             snprintf(errstr, len, "--search cannot be used with --bidir");
             break;
+        case IERTTPROBE:
+            snprintf(errstr, len, "--max-rtt: no RTT probe replies (server may not support --max-rtt, or UDP server port + 1 is blocked)");
+            break;
         case IEMAXRTT:
             snprintf(errstr, len, "--max-rtt must be a number of milliseconds greater than 0 and at most %d", SEARCH_MAX_RTT_MS);
             break;

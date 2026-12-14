@@ -151,6 +151,9 @@ int	iperf_get_test_duration( struct iperf_test* ipt );
 char	iperf_get_test_role( struct iperf_test* ipt );
 int	iperf_get_test_reverse( struct iperf_test* ipt );
 int	iperf_get_test_bidirectional( struct iperf_test* ipt );
+double	iperf_get_test_rtt_p95( struct iperf_test* ipt );
+double	iperf_get_test_rtt_idle_p95( struct iperf_test* ipt );
+int	iperf_get_test_rtt_replies( struct iperf_test* ipt );
 int	iperf_get_test_blksize( struct iperf_test* ipt );
 FILE*	iperf_get_test_outfile( struct iperf_test* ipt );
 uint64_t iperf_get_test_rate( struct iperf_test* ipt );
@@ -485,6 +488,11 @@ enum {
      *   IEMAXRTT : --max-rtt 값이 숫자가 아니거나 범위(0 초과 SEARCH_MAX_RTT_MS 이하) 밖
      */
     IEMAXRTT = 48,          // --max-rtt must be greater than 0 ms
+    /*
+     *   IERTTPROBE : --max-rtt인데 RTT 프로브 응답이 하나도 없음 (구버전 서버, UDP 포트 막힘).
+     *                기준을 조용히 빼면 잘못된 답이 나오므로 탐색을 멈춘다.
+     */
+    IERTTPROBE = 49,        // no RTT probe replies for --max-rtt
 
     /* Test errors */
     IENEWTEST = 100,        // Unable to create a new test (check perror)
