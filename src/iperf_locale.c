@@ -205,6 +205,15 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            /* --max-rtt 도움말: 생략하면 손실 기준만으로 탐색 */
                            "  --max-rtt #               maximum acceptable RTT p95 (ms) under load,\n"
                            "                            optional pass criterion for --search\n"
+                           /* --profile 도움말: 기준 출처는 iperf_search.c의 프리셋 표 */
+                           "  --profile NAME            --search preset for an application (UDP);\n"
+                           "                            sets direction, limits and a 100M cap per direction\n"
+                           "      gaming                cloud gaming download: >=25M, RTT p95 <80ms\n"
+                           "      streaming             live streaming upload: >=17M (1080p60 H.264)\n"
+                           "      meeting               video call both ways: up/down >=3.8/3M,\n"
+                           "                            RTT p95 <=150ms, jitter <=40ms, loss <=2%%\n"
+                           "                            --max-loss/--max-rtt/--max-bitrate override the preset;\n"
+                           "                            RTT uses the built-in probe on UDP server port + 1\n"
                            "  -w, --window    #[KMG]    set send/receive socket buffer sizes\n"
                            "                            (indirectly sets TCP window size)\n"
 

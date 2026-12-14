@@ -122,6 +122,7 @@ typedef atomic_uint_fast64_t atomic_iperf_size_t;
  *   OPT_MAX_RTT : --max-rtt (탐색 합격 기준: 부하 중 RTT p95, ms)
  */
 #define OPT_MAX_RTT 39
+#define OPT_PROFILE 40   /* --profile NAME (사용 목적별 탐색 프리셋) */
 
 /* states */
 #define TEST_START 1
@@ -493,6 +494,12 @@ enum {
      *                기준을 조용히 빼면 잘못된 답이 나오므로 탐색을 멈춘다.
      */
     IERTTPROBE = 49,        // no RTT probe replies for --max-rtt
+    /*
+     *   IEPROFILE     : --profile 이름이 틀림, 두 번 씀, 또는 --search -u 없이 씀
+     *   IEPROFILEMODE : --profile이 방향을 정하므로 -R/--bidir와 같이 못 씀, -n/-k/-F·-t 0도 불가
+     */
+    IEPROFILE = 50,         // --profile requires --search -u and a known name
+    IEPROFILEMODE = 51,     // --profile cannot be combined with -R/--bidir/-n/-k/-F
 
     /* Test errors */
     IENEWTEST = 100,        // Unable to create a new test (check perror)

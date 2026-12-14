@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <getopt.h>
 
 #include "iperf.h"
 #include "iperf_api.h"
@@ -55,6 +56,52 @@ int test_iperf_set_mss(struct iperf_test *test)
     mss = iperf_get_test_mss(test);
     assert(mss == 535);
     return 0;
+}
+
+/*
+ *   --profile 파싱 시험 (graphtest의 이주형 시험을 옮김). 연결 없이 옵션 해석 결과만 본다.
+ *   프리셋별 방향(-R/--bidir 자동), 기본값(상한 100M, 손실·RTT 기준, UDP 1200바이트),
+ *   직접 준 --max-loss·--max-bitrate가 우선하는지, 잘못된 조합이 오류인지 확인한다.
+ */
+static void
+test_profiles(void)
+{
+    char *names[] = {"gaming", "streaming", "meeting"};
+    for (int i = 0; i < 3; i++) {
+        char *args[] = {"iperf3", "-c", "127.0.0.1", "-u", "--profile", names[i], "--search",
+                        "--max-loss", "0.3", "--max-bitrate", "45M", NULL};
+        for (int argc = 7; argc <= 11; argc += 4) {
+            struct iperf_test *test = iperf_new_test();
+            assert(test);
+            iperf_defaults(test);
+            assert(iperf_parse_arguments(test, argc, args) == 0);
+            const struct search_profile *p = test->profile;
+            assert(p && !strcmp(p->name, names[i]));
+            assert(test->reverse == (i == 0) && test->bidirectional == (i == 2));
+            assert(test->max_bitrate == (argc == 7 ? 100000000 : 45000000));
+            assert(test->max_loss == (argc == 7 ? (i == 2 ? 2 : -1) : 0.3));
+            assert(test->max_rtt == (i == 0 ? 80 : i == 1 ? -1 : 150));
+            assert(iperf_get_test_blksize(test) == 1200);
+            iperf_free_test(test);
+        }
+    }
+    /* 오류: --search 없음, 모르는 이름, -R 같이 씀 */
+    char *bad[][9] = {
+        {"iperf3", "-c", "127.0.0.1", "-u", "--profile", "gaming", NULL},
+        {"iperf3", "-c", "127.0.0.1", "-u", "--search", "--profile", "chess", NULL},
+        {"iperf3", "-c", "127.0.0.1", "-u", "--search", "--profile", "gaming", "-R", NULL},
+    };
+    int bad_errno[] = {IEPROFILE, IEPROFILE, IEPROFILEMODE};
+    int bad_argc[] = {6, 7, 8};
+    for (int i = 0; i < 3; i++) {
+        struct iperf_test *test = iperf_new_test();
+        assert(test);
+        iperf_defaults(test);
+        /* 파싱이 옵션 검사 단계에서 실패하면 getopt의 optind가 남으므로 시험마다 초기화 */
+        optind = 0;
+        assert(iperf_parse_arguments(test, bad_argc[i], bad[i]) < 0 && i_errno == bad_errno[i]);
+        iperf_free_test(test);
+    }
 }
 
 int
@@ -83,6 +130,7 @@ main(int argc, char **argv)
     ret += test_iperf_set_mss(test);
 
     iperf_free_test(test);
+    test_profiles();
 
     if (ret != 0)
     {

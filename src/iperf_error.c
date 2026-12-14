@@ -236,6 +236,12 @@ iperf_strerror(int int_errno)
         case IESEARCHBIDIR:
             snprintf(errstr, len, "--search cannot be used with --bidir");
             break;
+        case IEPROFILE:
+            snprintf(errstr, len, "--profile requires --search -u and one of: gaming, streaming, meeting (use once)");
+            break;
+        case IEPROFILEMODE:
+            snprintf(errstr, len, "--profile sets the direction itself; omit -R/--bidir and use timed tests (-t >= 1) without -n/-k/-F");
+            break;
         case IERTTPROBE:
             snprintf(errstr, len, "--max-rtt: no RTT probe replies (server may not support --max-rtt, or UDP server port + 1 is blocked)");
             break;
