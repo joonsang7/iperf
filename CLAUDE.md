@@ -239,14 +239,15 @@ Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
 ### C. `--max-rtt` 지연 기준 (12/14 확정: 프로브 RTT 방식)
 - 별도 UDP 프로브로 부하 중 RTT p95 측정. 팀원 `qos-auto/probe.c`(12바이트 요청, 75 ms 간격, 응답 기한 500 ms)를 **iperf3 안으로 이식** — `qos` 같은 바깥 프로그램 방식은 최종 결과물이 아님 (8장)
 - 역할 (12/14)
-  - 이준상 : `--max-rtt` 옵션(파싱·검사·도움말), 조합 검사, `--search` 판정 연결(`src/iperf_search.c`)
-  - 이주형 : 프로브 이식 — 서버 측 응답(echo), 클라이언트 측 프로브 송신, p95 계산
+  - 이준상 : `--max-rtt` 옵션(파싱·검사·도움말), 조합 검사, `--search` 판정 연결(`src/iperf_search.c`),
+             프로브 이식(`src/iperf_probe.c`, 12/14 팀원 동의로 담당 변경. 원형은 이주형 `qos-auto/probe.c`)
+  - 이주형 : 이후 `--profile` 등 (12/14 변경, 세부는 팀 결정)
 - 접점 (12/14 확정, 판정 쪽 구현 `feature/max-rtt`)
   - `struct iperf_test` 필드 (클라이언트 측, `iperf_defaults()`·`iperf_reset_test()`에서 -1, -1, 0으로 초기화)
     - `double rtt_p95`      : 부하 중 RTT p95 (ms). 측정 못 했거나 응답이 판정하기에 모자라면 -1
     - `double rtt_idle_p95` : 부하 전(무부하) RTT p95 (ms). 없으면 -1 (`--profile`, 늘어난 지연 계산용)
     - `int rtt_replies`     : 부하 중 받은 프로브 응답 수
-  - 프로브 쪽 할 일: 시험 1회(`iperf_run_client()`)가 끝나기 전에 위 3개를 채운다. "모자람"의 기준(예: `qos-auto`의 응답률 하한)은 프로브 쪽이 정해 `rtt_p95 = -1`로 알림
+  - 프로브 쪽: 시험 1회(`iperf_run_client()`)가 끝나기 전에 위 3개를 채운다. "모자람" = 워밍업 뒤 요청 10개 미만 또는 응답률 95% 미만(`qos-auto`와 같음) → `rtt_p95 = -1`. `rtt_idle_p95`는 아직 측정 안 함(-1, `--profile`에서 필요하면 추가)
   - 판정 쪽은 getter로만 읽는다: `iperf_get_test_rtt_p95()`, `iperf_get_test_rtt_idle_p95()`, `iperf_get_test_rtt_replies()`
 - 판정 (`--max-rtt`를 줬을 때만, `src/iperf_search.c`)
   - RTT p95 > `--max-rtt` → FAIL `(rtt)`
@@ -256,8 +257,9 @@ Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
 - 프로브 포트 (12/14 확정): **서버 포트 + 1** (기본 5202, `-p`를 따라감, `qos-auto`와 같은 번호). 5201은 UDP 시험 때 서버의 데이터 수신 소켓이라 프로브가 섞임
   - 서버는 파라미터에 key `"max_rtt"`(클라이언트가 `--max-rtt`를 쓰면 `send_parameters`가 보냄, 구현됨)가 있는 시험 동안만 포트를 열고 시험이 끝나면 닫는다. 응답은 제어 연결의 클라이언트 IP에만
   - 옵션을 안 쓰면 포트가 안 열려 기존 iperf3와 동일. 실제 네트워크 시험은 EC2 보안 그룹에서 UDP 5202 허용 필요
-- 프로브 병합 전에는 `--max-rtt`를 쓰면 첫 시험 뒤 항상 `IERTTPROBE` (의도한 동작)
+- 프로브 구현 (12/14, `feature/max-rtt`, `src/iperf_probe.c`): 12바이트 요청 75 ms 간격, 응답 기한 500 ms. 클라이언트는 TEST_RUNNING에서 송신 시작, 부하 종료 시 송신 중지, 결과 교환 뒤 남은 응답을 기다려 결과를 채움. 서버는 `cleanup_server`에서 포트를 닫음
 - 완료 기준: 큰 큐(`tc rate 50mbit`, limit 기본)에서 손실 0%여도 RTT 기준으로 50M 근처 선택 (지난 실험: 80M 손실 0%, 3초 지연)
+  - 결과 (12/14, `--max-loss 1 --max-bitrate 100M --max-rtt 50 -l 1400`): 48.44M 선택, 50M은 RTT p95 286 ms. 상한 49.5M에서는 수신률 검사를 통과(0.980)한 과부하를 RTT p95 191 ms로 FAIL `(rtt)` → 47.95M
 
 ### D. 검증·정리
 - 조건별 결과 표(병목 20/50/100 Mbit × 큐 크게/작게), Doxygen 주석, PR(한국어)
@@ -331,7 +333,7 @@ Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
 - 작업 순서: 반복 측정 탐색(B) 먼저 → 지연 기준(C) → 한 연결 안 탐색(개선 단계)
 - UDP 1번 기능 먼저, TCP 확장은 이후
 - 지연 기준은 프로브 RTT 방식, 옵션 `--max-rtt` (12/14). 12/12의 `--max-delay`(UDP 보낸 시각으로 큐 지연) 제안은 철회: 이후 `--profile gaming`·`--profile meeting`(사용 목적별 요구사항과 차이 출력)은 "핑 50 ms 이하" 같은 절대 RTT가 필요한데, 큐 지연 방식은 부하로 늘어난 지연만 앎. 프로브는 (부하 중 − 무부하)로 늘어난 지연도 구할 수 있어 하나로 둘 다 처리
-- 프로브는 `qos` 바깥 프로그램이 아니라 iperf3 안으로 이식 (12/14). 역할은 C단계 참고
+- 프로브는 `qos` 바깥 프로그램이 아니라 iperf3 안으로 이식 (12/14). 프로브 이식도 이준상 담당으로 변경(12/14, 팀원 동의). 역할은 C단계 참고
 - `--max-rtt`는 `--search` 필수, `--search` 안에서 `--max-rtt`는 생략 가능 (12/14). 이후 `--profile`도 `--search` 필수로 할 예정
 - 프로브 접점(필드 3개 + getter), 포트(서버 포트 + 1), 응답 0이면 오류 `IERTTPROBE` (12/14, 이준상). 상세는 C단계
 
