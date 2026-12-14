@@ -15,4 +15,9 @@
  */
 int iperf_search_run(struct iperf_test *test, int argc, char **argv);
 
+/*
+ *   --profile 이름으로 프리셋을 찾는다. 없으면 NULL
+ */
+const struct search_profile *iperf_search_profile(const char *name);
+
 #endif /* __IPERF_SEARCH_H */

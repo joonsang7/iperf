@@ -303,6 +303,25 @@ enum debug_level {
 
 struct iperf_probe;   /* --max-rtt RTT 프로브 상태 (iperf_probe.c) */
 
+/*
+ *   --profile 프리셋 (사용 목적별 서비스 기준, 표는 iperf_search.c)
+ *   name       : 명령줄 이름 (gaming, streaming, meeting)
+ *   min_up     : 업로드 수신 처리량 하한 (bit/s), 0 = 검사 안 함
+ *   min_down   : 다운로드 수신 처리량 하한 (bit/s), 0 = 검사 안 함
+ *   rtt_ms     : 부하 중 RTT p95 상한 (ms), 0 = 검사 안 함. --max-rtt 기본값이 된다
+ *   jitter_ms  : 지터 상한 (ms), 0 = 검사 안 함
+ *   strict_rtt : 1이면 RTT가 상한과 같아도 불합격 ("80 ms 미만")
+ *   loss_pct   : 손실률 상한 (%). 음수 = 기준 없음. --max-loss 기본값이 된다
+ *   방향은 min_up·min_down으로 정한다: 다운로드만 → -R, 둘 다 → --bidir, 업로드만 → 기본
+ */
+struct search_profile {
+    const char *name;
+    double      min_up, min_down;
+    double      rtt_ms, jitter_ms;
+    int         strict_rtt;
+    double      loss_pct;
+};
+
 struct iperf_test
 {
     pthread_mutex_t print_mutex;
@@ -383,6 +402,7 @@ struct iperf_test
     double    rtt_idle_p95;
     int       rtt_replies;
     struct iperf_probe *probe;                  /* 실행 중인 RTT 프로브, 없으면 NULL */
+    const struct search_profile *profile;       /* --profile 프리셋, 없으면 NULL */
     int	      verbose;                          /* -V option - verbose mode */
     int	      json_output;                      /* -J option - JSON output */
     int	      json_stream;                      /* --json-stream */
@@ -491,6 +511,14 @@ struct iperf_test
  *   프로브 응답 대기 시간을 무한정 늘리지 않으려고 막는다.
  */
 #define SEARCH_MAX_RTT_MS 10000
+/*
+ *   --profile 기본값
+ *   SEARCH_PROFILE_MAX_BITRATE : --max-bitrate를 안 주면 방향별 상한 100 Mbit/s
+ *   SEARCH_PROFILE_BLKSIZE     : -l을 안 주면 UDP 페이로드 1200바이트. 루프백·Wi-Fi·원격에서
+ *                                같은 크기로 비교하려고 (iperf3 기본은 경로 MSS라 루프백이면 약 32 KB)
+ */
+#define SEARCH_PROFILE_MAX_BITRATE 100000000
+#define SEARCH_PROFILE_BLKSIZE 1200
 
 #define SEC_TO_NS 1000000000LL	/* too big for enum/const on some platforms */
 #define MAX_RESULT_STRING 4096

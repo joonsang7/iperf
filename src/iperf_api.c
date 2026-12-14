@@ -94,6 +94,7 @@
 #include "iperf_auth.h"
 #endif /* HAVE_SSL */
 #include "iperf_probe.h"
+#include "iperf_search.h"
 
 /* Forwards. */
 static int send_parameters(struct iperf_test *test);
@@ -1163,6 +1164,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         {"search", no_argument, NULL, OPT_SEARCH},
         {"max-bitrate", required_argument, NULL, OPT_MAX_BITRATE},
         {"max-rtt", required_argument, NULL, OPT_MAX_RTT},
+        {"profile", required_argument, NULL, OPT_PROFILE},
         {"window", required_argument, NULL, 'w'},
         {"bind", required_argument, NULL, 'B'},
 #if defined(CAN_BIND_TO_DEVICE)
@@ -1539,6 +1541,15 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 client_flag = 1;
                 break;
             }
+            case OPT_PROFILE:
+                /* 프리셋 이름 확인. --search·방향과의 조합은 모든 옵션을 읽은 뒤 검사 */
+                if (test->profile != NULL ||
+                    (test->profile = iperf_search_profile(optarg)) == NULL) {
+                    i_errno = IEPROFILE;
+                    return -1;
+                }
+                client_flag = 1;
+                break;
             case 'w':
                 // XXX: This is a socket buffer, not specific to TCP
 		// Do sanity checks as double-precision floating point
@@ -2035,7 +2046,9 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
     }
 
     if (blksize == 0) {
-	if (test->protocol->id == Pudp)
+	if (test->protocol->id == Pudp && test->profile != NULL)
+	    blksize = SEARCH_PROFILE_BLKSIZE;	/* --profile: 경로와 무관하게 같은 크기 */
+	else if (test->protocol->id == Pudp)
 	    blksize = 0;	/* try to dynamically determine from MSS */
 	else if (test->protocol->id == Psctp)
 	    blksize = DEFAULT_SCTP_BLKSIZE;
@@ -2079,6 +2092,11 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
      *   bidirectional             : 두 방향 손실을 어떻게 판정할지 미정이라 우선 막음 (-R은 허용)
      *   오류 문구는 main()이 iperf_strerror()로 출력한다.
      */
+    /* --profile은 탐색 프리셋이라 --search 필수 */
+    if (test->profile && !test->search) {
+        i_errno = IEPROFILE;
+        return -1;
+    }
     if (!test->search && (test->max_loss >= 0 || test->max_bitrate > 0 || test->max_rtt >= 0)) {
         i_errno = IESEARCHONLY;
         return -1;
@@ -2088,7 +2106,23 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
             i_errno = IESEARCHUDP;
             return -1;
         }
-        if (test->max_loss < 0 || test->max_bitrate == 0) {
+        if (test->profile) {
+            /*
+             *   --profile: 방향을 스스로 정하므로 -R/--bidir를 막고, 시간 기준 시험만 허용.
+             *   직접 준 --max-loss·--max-rtt·--max-bitrate가 프리셋 값보다 우선한다.
+             */
+            if (test->reverse || test->bidirectional || test->settings->bytes ||
+                test->settings->blocks || test->diskfile_name || (duration_flag && test->duration < 1)) {
+                i_errno = IEPROFILEMODE;
+                return -1;
+            }
+            if (test->max_loss < 0)
+                test->max_loss = test->profile->loss_pct;   /* 음수면 손실 기준 없음 */
+            if (test->max_rtt < 0 && test->profile->rtt_ms > 0)
+                test->max_rtt = test->profile->rtt_ms;
+            if (test->max_bitrate == 0)
+                test->max_bitrate = SEARCH_PROFILE_MAX_BITRATE;
+        } else if (test->max_loss < 0 || test->max_bitrate == 0) {
             i_errno = IESEARCHARGS;
             return -1;
         }
@@ -2099,6 +2133,13 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         if (test->bidirectional) {
             i_errno = IESEARCHBIDIR;
             return -1;
+        }
+        /* --profile 방향: 다운로드만 → -R, 양방향(meeting) → --bidir. 위 --bidir 검사 뒤에 켠다 */
+        if (test->profile && test->profile->min_down > 0) {
+            if (test->profile->min_up > 0)
+                iperf_set_test_bidirectional(test, 1);
+            else
+                iperf_set_test_reverse(test, 1);
         }
         /* -t·-n·-k를 안 줬으면 탐색용 기본 시험 시간. 기본 10초면 시험이 20회 안팎이라 몇 분 걸림 */
         if (!duration_flag && test->settings->bytes == 0 && test->settings->blocks == 0)
@@ -3644,6 +3685,7 @@ iperf_defaults(struct iperf_test *testp)
     testp->rtt_idle_p95 = -1;
     testp->rtt_replies = 0;
     testp->probe = NULL;
+    testp->profile = NULL;   /* --profile 없음 */
     testp->settings->bitrate_limit = 0;
     testp->settings->bitrate_limit_interval = 5;
     testp->settings->bitrate_limit_stats_per_interval = 0;
@@ -3975,6 +4017,7 @@ iperf_reset_test(struct iperf_test *test)
     test->rtt_idle_p95 = -1;
     test->rtt_replies = 0;
     iperf_probe_discard(test);   /* 남은 프로브가 있으면 정리 (보통 cleanup_server에서 이미 정리됨) */
+    test->profile = NULL;
     test->no_delay = 0;
 
     FD_ZERO(&test->read_set);

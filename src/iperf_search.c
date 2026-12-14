@@ -28,6 +28,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <math.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 #include "iperf_config.h"
 
@@ -63,8 +66,17 @@ enum { VERDICT_PASS, VERDICT_FAIL, VERDICT_HOLD };
  *   rate  : 손실로 설명 안 되게 수신이 모자람, 큐에 쌓임 (FAIL)
  *   steal : 시험 중 VM이 CPU를 빼앗겨 측정을 믿을 수 없음 (HOLD)
  *   rtt   : 부하 중 RTT p95 초과 (FAIL), 또는 프로브 응답이 모자라 판정 불가 (HOLD)
+ *   아래는 --profile에서만
+ *   jitter    : 지터 상한 초과 (FAIL)
+ *   up, down  : 수신 처리량이 서비스 최소 요구량 미만 (FAIL). 망이 막힌 게 아니라
+ *               시험 부하가 낮은 것이므로 이분 탐색에서는 합격처럼 위로 올라간다
+ *   data      : 양방향 시험의 다운로드 통계가 없음 (HOLD)
+ *   down_loss : 다운로드 손실률 초과 (FAIL),  down_rate : 다운로드 수신률 부족 (FAIL)
+ *   error     : 재시도까지 시험 실패, 과부하로 제어 연결이 끊긴 경우 등 (HOLD, 모든 탐색 공통)
  */
-enum { REASON_NONE, REASON_LOSS, REASON_RATE, REASON_STEAL, REASON_RTT };
+enum { REASON_NONE, REASON_LOSS, REASON_RATE, REASON_STEAL, REASON_RTT,
+       REASON_JITTER, REASON_UP, REASON_DOWN, REASON_DATA, REASON_DOWN_LOSS,
+       REASON_DOWN_RATE, REASON_ERROR, REASON_COUNT };
 
 /*
  *   후보 속도 하나의 시험 결과
@@ -77,6 +89,9 @@ enum { REASON_NONE, REASON_LOSS, REASON_RATE, REASON_STEAL, REASON_RTT };
  *   steal    : 시험별 CPU steal 비율 (0~1, 읽을 수 없으면 0)
  *   rtt      : 시험별 부하 중 RTT p95 (ms, --max-rtt 없거나 측정 못 했으면 -1)
  *   replies  : 시험별 RTT 프로브 응답 수
+ *   jitter   : 시험별 수신 측 지터 (ms). 양방향이면 업로드 쪽
+ *   down, down_sent, down_loss, down_jitter : 양방향(--profile meeting) 시험의 다운로드 쪽
+ *              수신 처리량·송신률·손실률·지터. 없으면 NAN
  *   reason   : FAIL·HOLD 이유 (REASON_LOSS / REASON_RATE / REASON_STEAL)
  *   median   : received의 중앙값 (PASS일 때만 의미 있음)
  */
@@ -89,6 +104,9 @@ struct search_cand {
     double steal[SEARCH_RUNS];
     double rtt[SEARCH_RUNS];
     int    replies[SEARCH_RUNS];
+    double jitter[SEARCH_RUNS];
+    double down[SEARCH_RUNS], down_sent[SEARCH_RUNS];
+    double down_loss[SEARCH_RUNS], down_jitter[SEARCH_RUNS];
     int    verdict;
     int    reason;
     double median;
@@ -124,16 +142,24 @@ median3(const double *v, int n)
  *   test 구조체는 시험 1회용이라(서버용 iperf_reset_test는 클라이언트 설정까지 지움)
  *   매번 새 test를 만들고 같은 argv로 옵션을 다시 파싱한다.
  *   argc, argv : main()이 받은 명령줄 그대로
- *   sent, received, loss : 출력. iperf 자체 JSON 요약(end.sum_sent / sum_received)에서 읽는다.
- *                  sum_received는 수신 측 값이라 -R이어도 손실 기준이 맞다.
- *   rtt, replies : 출력. 프로브 결과(iperf_get_test_rtt_p95/replies). test를 free하기 전에 읽는다.
+ *   c, i       : 결과를 c의 i번째 시험 칸에 쓴다.
+ *                송신률·수신률·손실률·지터는 iperf 자체 JSON 요약(end.sum_sent / sum_received)에서,
+ *                양방향이면 다운로드 쪽을 sum_sent_bidir_reverse / sum_received_bidir_reverse에서 읽는다.
+ *                sum_received는 수신 측 값이라 -R이어도 손실 기준이 맞다.
+ *                RTT는 프로브 결과(iperf_get_test_rtt_p95/replies). test를 free하기 전에 읽는다.
  *   return : 성공 0, 실패 -1 (i_errno 설정)
  */
-static int
-search_run_once(int argc, char **argv, double target,
-                double *sent, double *received, double *loss,
-                double *rtt, int *replies)
+static double
+search_num(cJSON *obj, const char *key)
 {
+    cJSON *v = obj ? cJSON_GetObjectItem(obj, key) : NULL;
+    return (v && cJSON_IsNumber(v)) ? v->valuedouble : NAN;
+}
+
+static int
+search_run_once(int argc, char **argv, struct search_cand *c, int i)
+{
+    double target = c->target;
     struct iperf_test *t;
     cJSON *top, *end, *s, *r, *v;
     int rc = -1;
@@ -154,23 +180,33 @@ search_run_once(int argc, char **argv, double target,
 
     if (iperf_run_client(t) < 0)
         goto out;
-    *rtt = iperf_get_test_rtt_p95(t);
-    *replies = iperf_get_test_rtt_replies(t);
+    c->rtt[i] = iperf_get_test_rtt_p95(t);
+    c->replies[i] = iperf_get_test_rtt_replies(t);
 
     top = cJSON_Parse(t->json_output_string ? t->json_output_string : "");
     end = top ? cJSON_GetObjectItem(top, "end") : NULL;
     s = end ? cJSON_GetObjectItem(end, "sum_sent") : NULL;
     r = end ? cJSON_GetObjectItem(end, "sum_received") : NULL;
     if (s && r && (v = cJSON_GetObjectItem(s, "bits_per_second")) != NULL) {
-        *sent = v->valuedouble;
+        c->sent[i] = v->valuedouble;
         if ((v = cJSON_GetObjectItem(r, "bits_per_second")) != NULL) {
-            *received = v->valuedouble;
+            c->received[i] = v->valuedouble;
             if ((v = cJSON_GetObjectItem(r, "lost_percent")) != NULL) {
-                *loss = v->valuedouble;
+                c->loss[i] = v->valuedouble;
                 rc = 0;
             }
         }
     }
+    c->jitter[i] = search_num(r, "jitter_ms");
+    if (t->bidirectional) {
+        cJSON *dr = end ? cJSON_GetObjectItem(end, "sum_received_bidir_reverse") : NULL;
+        cJSON *ds = end ? cJSON_GetObjectItem(end, "sum_sent_bidir_reverse") : NULL;
+        c->down[i] = search_num(dr, "bits_per_second");
+        c->down_sent[i] = search_num(ds, "bits_per_second");
+        c->down_loss[i] = search_num(dr, "lost_percent");
+        c->down_jitter[i] = search_num(dr, "jitter_ms");
+    } else
+        c->down[i] = c->down_sent[i] = c->down_loss[i] = c->down_jitter[i] = NAN;
     if (rc < 0)
         i_errno = IERECVRESULTS;   /* 요약이 없으면 결과 수신 실패로 본다 */
     cJSON_Delete(top);
@@ -219,31 +255,153 @@ search_cpu_ticks(unsigned long long *steal, unsigned long long *total)
  *   두 번째 시험부터는 시작 전에 SEARCH_PAUSE_SEC초 쉰다.
  */
 static int
-search_run_retry(struct iperf_test *test, int argc, char **argv, double target,
-                 double *sent, double *received, double *loss, double *steal,
-                 double *rtt, int *replies)
+search_run_retry(struct iperf_test *test, int argc, char **argv, struct search_cand *c, int i)
 {
-    static int first = 1;
+    static int first = 1, any_ok = 0;
     int attempt, have;
     unsigned long long st0, tot0, st1, tot1;
 
     for (attempt = 0; ; attempt++) {
+        /*
+         *   재시도 대기는 1·3·5초로 늘린다. 심한 과부하로 제어 연결이 끊기면 서버가
+         *   이전 시험을 정리하는 동안(루프백 20M 병목·양방향 100M에서 약 2초) "busy"를 돌려준다.
+         */
         if (!first)
-            sleep(SEARCH_PAUSE_SEC);
+            sleep(SEARCH_PAUSE_SEC * (2 * attempt + 1));
         first = 0;
         /* steal은 대기 시간을 빼고 시험 구간만 잰다 */
         have = (search_cpu_ticks(&st0, &tot0) == 0);
-        if (search_run_once(argc, argv, target, sent, received, loss, rtt, replies) == 0) {
-            *steal = 0;
+        if (search_run_once(argc, argv, c, i) == 0) {
+            c->steal[i] = 0;
             if (have && search_cpu_ticks(&st1, &tot1) == 0 && tot1 > tot0)
-                *steal = (double) (st1 - st0) / (double) (tot1 - tot0);
+                c->steal[i] = (double) (st1 - st0) / (double) (tot1 - tot0);
+            any_ok = 1;
             return 0;
         }
+        /*
+         *   재시도까지 실패: 탐색에서 한 번도 성공한 적이 없으면 서버에 닿지 않는 것이므로 -1(중지).
+         *   이미 성공한 적이 있으면 이 속도의 과부하로 연결이 끊긴 것으로 보고 1(이 후보만 보류).
+         */
         if (attempt >= SEARCH_RETRIES)
-            return -1;
+            return any_ok ? 1 : -1;
         iperf_err(test, "search trial at %.2f Mbit/s failed (%s), retrying",
-                  target / 1e6, iperf_strerror(i_errno));
+                  c->target / 1e6, iperf_strerror(i_errno));
     }
+}
+
+/*
+ *   --profile 프리셋 표. 기준은 각 서비스의 공개 권장값 (graphtest TERMINAL.md, 이주형 정리)
+ *   gaming    : NVIDIA GeForce NOW 1080p60 — 다운로드 25 Mbit/s 이상, 지연 80 ms 미만
+ *               https://www.nvidia.com/en-us/geforce-now/system-reqs/
+ *   streaming : YouTube Live H.264 1080p60 권장 영상 비트레이트 — 업로드 17 Mbit/s
+ *               https://support.google.com/youtube/answer/2853702
+ *   meeting   : Zoom 1080p — 업로드 3.8, 다운로드 3 Mbit/s 이상 (KB0058323),
+ *               통계 기준 지연 150 ms·지터 40 ms·손실 2% 이하 (KB0070504)
+ *   서비스 서버까지가 아니라 선택한 iperf3 서버까지의 경로를 UDP로 근사한 것이다.
+ *   RTT p95와 응답 수 기준(95%)은 프로젝트에서 정했다.
+ */
+static const struct search_profile search_profiles[] = {
+    /* name        min_up  min_down rtt_ms jitter strict loss */
+    { "gaming",        0,    25e6,    80,    0,    1,    -1 },
+    { "streaming",  17e6,       0,     0,    0,    0,    -1 },
+    { "meeting",   3.8e6,     3e6,   150,   40,    0,     2 },
+};
+
+const struct search_profile *
+iperf_search_profile(const char *name)
+{
+    size_t k;
+
+    for (k = 0; k < sizeof(search_profiles) / sizeof(search_profiles[0]); k++)
+        if (strcmp(name, search_profiles[k].name) == 0)
+            return &search_profiles[k];
+    return NULL;
+}
+
+/* 프리셋의 "미만" RTT 기준은 --max-rtt를 직접 주지 않았을 때만 적용 */
+static int
+search_strict_rtt(const struct iperf_test *t)
+{
+    return t->profile && t->profile->strict_rtt && t->max_rtt == t->profile->rtt_ms;
+}
+
+/*
+ *   --profile 기준 판정 (손실·수신률·RTT 검사를 통과한 뒤)
+ *   양방향이면 다운로드 쪽 통계·손실·수신률을 업로드와 같은 규칙으로 보고, 지터는 두 방향 중 큰 값.
+ *   마지막으로 서비스 최소 처리량: 다운로드만 시험(-R)이면 received가 곧 다운로드 처리량.
+ *   return : REASON_NONE이면 통과
+ */
+static int
+search_profile_reason(const struct iperf_test *t, const struct search_cand *c, int i)
+{
+    const struct search_profile *p = t->profile;
+    double jitter = c->jitter[i];
+
+    if (t->bidirectional) {
+        if (!isfinite(c->down_sent[i]) || !isfinite(c->down[i]) || !isfinite(c->down_loss[i]) ||
+            !isfinite(c->down_jitter[i]) || !isfinite(c->jitter[i]))
+            return REASON_DATA;
+        if (t->max_loss >= 0 && c->down_loss[i] > t->max_loss)
+            return REASON_DOWN_LOSS;
+        if (c->down[i] < c->down_sent[i] * (1 - c->down_loss[i] / 100) * (1 - SEARCH_RECV_TOL))
+            return REASON_DOWN_RATE;
+        jitter = fmax(c->jitter[i], c->down_jitter[i]);
+    }
+    if (p->jitter_ms > 0 && jitter > p->jitter_ms)
+        return REASON_JITTER;
+    if (p->min_up > 0 && c->received[i] < p->min_up)
+        return REASON_UP;
+    if (p->min_down > 0 && (t->reverse ? c->received[i] : c->down[i]) < p->min_down)
+        return REASON_DOWN;
+    return REASON_NONE;
+}
+
+/* FAIL·HOLD 이유의 짧은 이름 (출력 괄호 안, -J fail_reason·hold_reason) */
+static const char *
+search_reason_code(const struct search_cand *c)
+{
+    static const char *codes[REASON_COUNT] = {
+        "sent_rate", "loss", "rate", "steal", "rtt",
+        "jitter", "upload", "download", "missing_data", "down_loss", "down_rate", "error"
+    };
+    return codes[c->reason];
+}
+
+/* --profile 이유의 설명 문장 (마지막 시험 값) */
+static const char *
+search_reason_text(const struct iperf_test *t, const struct search_cand *c)
+{
+    static char buf[128];
+    const struct search_profile *p = t->profile;
+    int k = c->runs - 1;
+
+    switch (c->reason) {
+    case REASON_JITTER:
+        snprintf(buf, sizeof(buf), "jitter %.2f ms > %g ms",
+                 fmax(c->jitter[k], isfinite(c->down_jitter[k]) ? c->down_jitter[k] : 0), p->jitter_ms);
+        break;
+    case REASON_UP:
+        snprintf(buf, sizeof(buf), "upload %.3f Mbit/s below the %g Mbit/s service minimum",
+                 c->received[k] / 1e6, p->min_up / 1e6);
+        break;
+    case REASON_DOWN:
+        snprintf(buf, sizeof(buf), "download %.3f Mbit/s below the %g Mbit/s service minimum",
+                 (t->reverse ? c->received[k] : c->down[k]) / 1e6, p->min_down / 1e6);
+        break;
+    case REASON_DATA:
+        snprintf(buf, sizeof(buf), "download statistics missing in the bidirectional test");
+        break;
+    case REASON_DOWN_LOSS:
+        snprintf(buf, sizeof(buf), "download loss %.2f%% > %g%%", c->down_loss[k], t->max_loss);
+        break;
+    case REASON_DOWN_RATE:
+        snprintf(buf, sizeof(buf), "download received %.2f Mbit/s, below sent minus loss by more than %d%%",
+                 c->down[k] / 1e6, (int) (SEARCH_RECV_TOL * 100));
+        break;
+    default:
+        snprintf(buf, sizeof(buf), "-");
+    }
+    return buf;
 }
 
 /*
@@ -259,10 +417,15 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
     for (i = 0; i < SEARCH_RUNS; i++) {
         /* steal이 높았던 시험은 결과를 버리고 SEARCH_STEAL_RETRIES번까지 다시 한다 */
         for (s = 0; ; s++) {
-            if (search_run_retry(test, argc, argv, c->target, &c->sent[i],
-                                 &c->received[i], &c->loss[i], &c->steal[i],
-                                 &c->rtt[i], &c->replies[i]) < 0)
+            int rr = search_run_retry(test, argc, argv, c, i);
+            if (rr < 0)
                 return -1;
+            if (rr > 0) {
+                c->runs = i;   /* 실패한 시험은 결과가 없으므로 세지 않는다 */
+                c->verdict = VERDICT_HOLD;
+                c->reason = REASON_ERROR;
+                goto done;
+            }
             if (c->steal[i] <= SEARCH_STEAL_MAX || s >= SEARCH_STEAL_RETRIES)
                 break;
             if (!test->json_output)
@@ -286,6 +449,14 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
                          c->target / 1e6, i + 1, SEARCH_RUNS,
                          c->sent[i] / 1e6, c->received[i] / 1e6, c->loss[i], rtt);
         }
+        /* --profile: 판정에 쓰는 지터·다운로드 값도 보여 준다 */
+        if (!test->json_output && test->profile) {
+            if (test->bidirectional)
+                iperf_printf(test, "  down received %7.2f  loss %.2f%%  jitter up/down %.2f/%.2f ms\n",
+                             c->down[i] / 1e6, c->down_loss[i], c->jitter[i], c->down_jitter[i]);
+            else if (test->profile->jitter_ms > 0)
+                iperf_printf(test, "  jitter %.2f ms\n", c->jitter[i]);
+        }
         /*
          *   응답 0 = 서버가 프로브에 응답하지 않음 (구버전 서버, UDP 포트 막힘).
          *   다른 속도에서도 같으므로 후보를 넘기지 않고 탐색 전체를 멈춘다.
@@ -305,7 +476,8 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             c->reason = REASON_STEAL;
             break;
         }
-        if (c->loss[i] > test->max_loss) {
+        /* max_loss < 0 : --profile이 손실 기준을 안 둔 경우 (gaming, streaming) */
+        if (test->max_loss >= 0 && c->loss[i] > test->max_loss) {
             c->verdict = VERDICT_FAIL;
             c->reason = REASON_LOSS;
             break;
@@ -321,6 +493,15 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             break;
         }
         /*
+         *   양방향: 다운로드 쪽(서버 송신)도 목표 속도를 냈는지. 업로드 손실·수신률 검사 뒤에 둔다
+         *   (과부하면 서버 송신도 막혀 목표를 못 내는데, 그때는 보류가 아니라 FAIL이 맞다)
+         */
+        if (test->bidirectional && isfinite(c->down_sent[i]) &&
+            fabs(c->down_sent[i] - c->target) > c->target * SEARCH_RATE_TOL) {
+            c->verdict = VERDICT_HOLD;
+            break;
+        }
+        /*
          *   RTT 검사 (--max-rtt를 줬을 때만): 큰 큐는 넘친 패킷을 버리지 않고 쌓아
          *   손실·수신률이 정상이어도 지연이 커진다. 실시간 서비스가 끊기는 원인이라 따로 본다.
          *   rtt < 0 : 응답이 일부만 와서 p95를 믿을 수 없음 → 판정 보류
@@ -330,18 +511,27 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             c->reason = REASON_RTT;
             break;
         }
-        if (test->max_rtt >= 0 && c->rtt[i] > test->max_rtt) {
+        if (test->max_rtt >= 0 && (c->rtt[i] > test->max_rtt ||
+                                   (search_strict_rtt(test) && c->rtt[i] >= test->max_rtt))) {
             c->verdict = VERDICT_FAIL;
             c->reason = REASON_RTT;
             break;
         }
+        /* --profile 기준 (양방향 다운로드, 지터, 서비스 최소 처리량) */
+        if (test->profile && (c->reason = search_profile_reason(test, c, i)) != REASON_NONE) {
+            c->verdict = (c->reason == REASON_DATA) ? VERDICT_HOLD : VERDICT_FAIL;
+            break;
+        }
     }
+  done:
     if (c->verdict == VERDICT_PASS)
         c->median = median3(c->received, c->runs);
 
     if (!test->json_output) {
         if (c->verdict == VERDICT_PASS)
             iperf_printf(test, "  PASS  median received %.2f Mbit/s\n", c->median / 1e6);
+        else if (c->reason == REASON_ERROR)
+            iperf_printf(test, "  HOLD  trial failed %d times at this rate; skipped (error)\n", SEARCH_RETRIES + 1);
         else if (c->reason == REASON_LOSS)
             iperf_printf(test, "  FAIL  loss %.2f%% > %g%% (loss)\n", c->loss[c->runs - 1], test->max_loss);
         else if (c->reason == REASON_RATE)
@@ -351,6 +541,9 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
             iperf_printf(test, "  FAIL  RTT p95 %.2f ms > %g ms (rtt)\n", c->rtt[c->runs - 1], test->max_rtt);
         else if (c->reason == REASON_RTT)
             iperf_printf(test, "  HOLD  too few RTT probe replies (%d) to judge RTT (rtt)\n", c->replies[c->runs - 1]);
+        else if (c->reason >= REASON_JITTER)
+            iperf_printf(test, "  %s  %s (%s)\n", c->verdict == VERDICT_FAIL ? "FAIL" : "HOLD",
+                         search_reason_text(test, c), search_reason_code(c));
         else if (c->reason == REASON_STEAL)
             iperf_printf(test, "  HOLD  CPU steal %.1f%% > %d%% in every attempt (steal)\n",
                          c->steal[c->runs - 1] * 100, (int) (SEARCH_STEAL_MAX * 100));
@@ -359,6 +552,352 @@ search_test_cand(struct iperf_test *test, int argc, char **argv, struct search_c
         iflush(test);
     }
     return 0;
+}
+
+/*
+ *   --profile 보고서 (graphtest의 이주형 구현을 옮김. RTT는 내장 프로브 값으로 바꿈)
+ *   상태    : PASS(합격 후보 있음) → SUITABLE, HOLD가 있거나 상한이 요구량보다 낮음 → INCONCLUSIVE,
+ *             나머지 → UNSUITABLE
+ *   권장 조치 : 이유별로 대표 후보 하나씩. 같은 문장을 화면과 -J(recommendations)에 쓴다
+ */
+static void
+profile_note(cJSON *notes, const char *code, int index, const char *finding, const char *action)
+{
+    cJSON *note = cJSON_CreateObject();
+
+    cJSON_AddStringToObject(note, "code", code);
+    if (index >= 0)
+        cJSON_AddNumberToObject(note, "candidate", index + 1);
+    cJSON_AddStringToObject(note, "finding", finding);
+    cJSON_AddStringToObject(note, "action", action);
+    cJSON_AddItemToArray(notes, note);
+}
+
+/* 서비스 최소 처리량보다 상한이 낮으면 판단 불가 */
+static int
+profile_capped(const struct iperf_test *t)
+{
+    return (double) t->max_bitrate < fmax(t->profile->min_up, t->profile->min_down);
+}
+
+static void
+profile_guidance(struct iperf_test *t, const struct search_cand *c, int n, int best, cJSON *json)
+{
+    const struct search_profile *p = t->profile;
+    const double minimum = fmax(p->min_up, p->min_down);
+    cJSON *notes = cJSON_AddArrayToObject(json, "recommendations");
+    char finding[192], evidence[256];
+    int held = 0, highest = 0, example[REASON_COUNT], i, r;
+
+    for (i = 0; i < n; i++) {
+        if (c[i].verdict == VERDICT_HOLD) held++;
+        if (c[i].target > c[highest].target) highest = i;
+    }
+    cJSON_AddStringToObject(json, "status", best >= 0 ? "PASS" : held ? "HOLD" : "NO_PASS");
+
+    if (best >= 0) {
+        snprintf(finding, sizeof(finding), "%.3f Mbps%s passed all %d trials.",
+                 c[best].target / 1e6, t->bidirectional ? " per direction" : "", c[best].runs);
+        profile_note(notes, "qualified", best, finding,
+                     t->reverse ? "Check the same connection with GeForce NOW's network test." :
+                     t->bidirectional ? "Verify both directions during a Zoom test call with video on." :
+                     "Check upload headroom for audio and overhead before trying 17 Mbps video.");
+    } else if (profile_capped(t)) {
+        snprintf(finding, sizeof(finding), "Search cap %g Mbps is below the %g Mbps requirement.",
+                 t->max_bitrate / 1e6, minimum / 1e6);
+        profile_note(notes, "cap_low", -1, finding,
+                     "Raise --max-bitrate above the requirement and repeat the test.");
+    }
+
+    /*
+     *   이유별 대표 후보: 합격 후보보다 낮은 속도의 FAIL, 더 높은 후보가 넘은 최소 처리량 FAIL은
+     *   망 문제가 아니므로 뺀다. 처리량 부족은 가장 높은 후보, 나머지는 가장 낮은 후보를 보여 준다.
+     */
+    for (r = 0; r < REASON_COUNT; r++)
+        example[r] = -1;
+    for (i = 0; i < n; i++) {
+        const struct search_cand *a = &c[i];
+        int low = a->reason == REASON_UP || a->reason == REASON_DOWN, prev = example[a->reason];
+        if (a->verdict == VERDICT_PASS || (!a->runs && a->reason != REASON_ERROR))
+            continue;
+        if (low && (best >= 0 || profile_capped(t) || (a->target < minimum && i != highest)))
+            continue;
+        if (best >= 0 && a->verdict == VERDICT_FAIL && a->target <= c[best].target)
+            continue;
+        if (prev < 0 || (low ? a->target > c[prev].target : a->target < c[prev].target))
+            example[a->reason] = i;
+    }
+    for (r = 0; r < REASON_COUNT; r++) {
+        const struct search_cand *a;
+        const char *code, *action;
+        int k;
+        if ((i = example[r]) < 0)
+            continue;
+        a = &c[i];
+        k = a->runs - 1;
+        code = search_reason_code(a);
+        switch (r) {
+        case REASON_RTT:
+            if (a->verdict == VERDICT_HOLD) {
+                code = "probe";
+                snprintf(finding, sizeof(finding), "Too few RTT probe replies (%d) to judge RTT.", a->replies[k]);
+                action = "Check that UDP server port + 1 (default 5202) is open and repeat.";
+            } else {
+                snprintf(finding, sizeof(finding), "RTT p95 %.3f ms (need %s%g ms).",
+                         a->rtt[k], search_strict_rtt(t) ? "<" : "<=", t->max_rtt);
+                action = "Pause other transfers and compare RTT at the same load over Ethernet.";
+            }
+            break;
+        case REASON_JITTER:
+            snprintf(finding, sizeof(finding), "Jitter up/down %.3f/%.3f ms (limit %g ms).",
+                     a->jitter[k], a->down_jitter[k], p->jitter_ms);
+            action = "Pause background uploads and repeat the bidirectional test.";
+            break;
+        case REASON_LOSS:
+        case REASON_DOWN_LOSS:
+            code = "loss";
+            snprintf(finding, sizeof(finding), "%s loss %.4f%% (limit %g%%).",
+                     t->reverse || r == REASON_DOWN_LOSS ? "Download" : "Upload",
+                     r == REASON_DOWN_LOSS ? a->down_loss[k] : a->loss[k], t->max_loss);
+            action = "Compare loss at a lower load and on a wired connection.";
+            break;
+        case REASON_UP:
+        case REASON_DOWN:
+            snprintf(finding, sizeof(finding), "%s %.4f Mbps (need >=%g Mbps).",
+                     r == REASON_UP ? "Upload" : "Download",
+                     (r == REASON_DOWN && t->bidirectional ? a->down[k] : a->received[k]) / 1e6,
+                     (r == REASON_UP ? p->min_up : p->min_down) / 1e6);
+            action = t->reverse ? "Pause downloads and try a lower cloud gaming resolution." :
+                     t->bidirectional ? "Pause other transfers and retest. Try a lower Zoom video resolution." :
+                     "Pause other uploads or lower the encoder resolution and bitrate.";
+            break;
+        case REASON_RATE:
+        case REASON_DOWN_RATE:
+            code = "delivery";
+            snprintf(finding, sizeof(finding), "%s delivery below the loss-adjusted rate.",
+                     t->reverse || r == REASON_DOWN_RATE ? "Download" : "Upload");
+            action = "Repeat with a longer -t and compare sender and receiver rates.";
+            break;
+        case REASON_STEAL:
+            code = "cpu";
+            snprintf(finding, sizeof(finding), "CPU steal %.2f%% after retries.", a->steal[k] * 100);
+            action = "Repeat on a less busy VM before judging network quality.";
+            break;
+        case REASON_DATA:
+            snprintf(finding, sizeof(finding), "Incomplete bidirectional statistics.");
+            action = "Check both iperf3 versions and repeat with -J.";
+            break;
+        case REASON_ERROR:
+            snprintf(finding, sizeof(finding), "Trial failed %d times (connection lost under load).",
+                     SEARCH_RETRIES + 1);
+            action = "Lower --max-bitrate or retest later; heavy overload can break the control connection.";
+            break;
+        default:
+            code = "sender";
+            snprintf(finding, sizeof(finding), "Sender missed the %.3f Mbps target.", a->target / 1e6);
+            action = "Check sender CPU load and pacing before repeating the test.";
+        }
+        snprintf(evidence, sizeof(evidence), "%s at %.3f Mbps, trial %d: %s",
+                 a->verdict == VERDICT_FAIL ? "FAIL" : "HOLD", a->target / 1e6,
+                 r == REASON_ERROR ? a->runs + 1 : k + 1, finding);
+        profile_note(notes, code, i, evidence, action);
+    }
+}
+
+/* 합격 후보의 3회 중 가장 나쁜 값 (RTT·지터·손실은 클수록 나쁨). 음수(측정 못 함)는 건너뜀 */
+static double
+report_peak(const double *v, int n)
+{
+    double peak = NAN;
+    int i;
+
+    for (i = 0; i < n; i++)
+        if (isfinite(v[i]) && v[i] >= 0 && !(peak >= v[i]))
+            peak = v[i];
+    return peak;
+}
+
+enum report_rule { AT_LEAST, AT_MOST, BELOW };
+
+static void
+report_metric(struct iperf_test *t, const char *label, double value,
+              const char *unit, enum report_rule rule, double limit)
+{
+    char text[48], required[48];
+    int pass = rule == AT_LEAST ? value >= limit : rule == BELOW ? value < limit : value <= limit;
+
+    snprintf(required, sizeof(required), "%s%g %s",
+             rule == AT_LEAST ? ">=" : rule == BELOW ? "<" : "<=", limit, unit);
+    if (isfinite(value))
+        snprintf(text, sizeof(text), "%.3f %s", value, unit);
+    else
+        snprintf(text, sizeof(text), "--");
+    iperf_printf(t, "%-18s%-16s%-15s%s\n", label, text, required,
+                 !isfinite(value) ? "HOLD" : pass ? "PASS" : "FAIL");
+}
+
+/* 루프백 서버면 인터넷 품질이 아니라는 안내를 붙인다 */
+static int
+report_loopback(const char *host)
+{
+    struct in_addr v4;
+    struct in6_addr v6;
+
+    if (!host)
+        return 0;
+    if (inet_pton(AF_INET, host, &v4) == 1)
+        return (ntohl(v4.s_addr) >> 24) == 127;
+    if (inet_pton(AF_INET6, host, &v6) == 1)
+        return IN6_IS_ADDR_LOOPBACK(&v6) || (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127);
+    return !strcmp(host, "localhost");
+}
+
+static void
+report_settings(struct iperf_test *t, int passed, int uncertain, double upload)
+{
+    iperf_printf(t, "\n[Recommended Settings]\n");
+    if (uncertain)
+        iperf_printf(t, "- Repeat the test before choosing a quality setting.\n");
+    else if (t->bidirectional)
+        iperf_printf(t, "- Video Quality     : %s\n",
+                     passed ? "Full HD (1080p), if available" : "Try a call with HD off");
+    else if (t->reverse) {
+        if (passed)
+            iperf_printf(t, "- Resolution        : 1920 x 1080\n- Frame Rate        : 60 FPS\n");
+        else
+            iperf_printf(t, "- Try automatic quality and repeat the in-app test.\n");
+    } else if (passed || (upload >= 8e6 && upload < t->profile->min_up)) {
+        if (!passed)
+            iperf_printf(t, "- Lower-quality option to test (not verified)\n");
+        iperf_printf(t, "- Resolution        : %s\n- Frame Rate        : 60 FPS\n"
+                        "- Video Bitrate     : %s Kbps\n- Video Codec       : H.264\n",
+                     passed ? "1920 x 1080" : "1280 x 720", passed ? "17,000" : "8,000");
+    } else
+        iperf_printf(t, "- Retest at a lower bitrate before streaming live.\n");
+}
+
+/*
+ *   텍스트 보고서. 합격이면 선택 후보, 아니면 가장 높은 부하의 후보 하나로 일관되게 보여 준다.
+ */
+static void
+profile_report(struct iperf_test *t, const struct search_cand *c, int n, int best, int at_max)
+{
+    const struct search_profile *p = t->profile;
+    const char *line = "======================================================";
+    const char *name = t->reverse ? "Gaming" : t->bidirectional ? "Meeting" : "Streaming";
+    const char *service = t->reverse ? "NVIDIA GeForce NOW" : t->bidirectional ? "Zoom" : "YouTube Live";
+    const char *quality = t->reverse ? "1080p / 60 FPS" : t->bidirectional ? "1080p HD" : "1080p / 60 FPS / H.264";
+    cJSON *summary = cJSON_CreateObject(), *notes, *note;
+    const struct search_cand *a;
+    const char *status, *result, *host = t->server_hostname;
+    int idx = best, k, i, held, capped, valid, local, uncertain;
+    double rx, down, rtt;
+
+    if (!summary)
+        return;
+    profile_guidance(t, c, n, best, summary);
+    notes = cJSON_GetObjectItem(summary, "recommendations");
+    /* 합격이 없으면 결과가 있는(runs > 0) 후보 중 가장 높은 부하 */
+    if (idx < 0)
+        for (i = 0; i < n; i++)
+            if (c[i].runs > 0 && (idx < 0 || c[i].target > c[idx].target))
+                idx = i;
+    if (idx < 0) {
+        iperf_printf(t, "\nNo trial produced results; the %s profile could not be judged (INCONCLUSIVE).\n", p->name);
+        cJSON_Delete(summary);
+        return;
+    }
+    a = &c[idx];
+    k = a->runs - 1;
+    status = cJSON_GetStringValue(cJSON_GetObjectItem(summary, "status"));
+    held = status && !strcmp(status, "HOLD");
+    capped = profile_capped(t);
+    result = best >= 0 ? "SUITABLE" : held || capped ? "INCONCLUSIVE" : "UNSUITABLE";
+    rx = best >= 0 ? a->median : a->received[k];
+    down = t->reverse ? rx : best >= 0 ? median3(a->down, a->runs) : a->down[k];
+    rtt = best >= 0 ? report_peak(a->rtt, a->runs) : (a->rtt[k] >= 0 ? a->rtt[k] : NAN);
+    valid = isfinite(rtt);
+    local = report_loopback(host);
+    uncertain = best < 0 && (held || capped);
+
+    iperf_printf(t, "\n%s\n              NETWORK PERFORMANCE REPORT\n%s\n\n", line, line);
+    iperf_printf(t, "%-21s%s\n%-21s%s\n%-21s%s\n", "Profile", name, "Service", service,
+                 "Target Quality", quality);
+    iperf_printf(t, "%-21s%s%s\n", "Test Server", host ? host : "Unknown", local ? " (loopback)" : "");
+    iperf_printf(t, "\n[Performance]\n%-18s%-16s%-15s%s\n", "", "Measured", "Required", "Status");
+    if (p->min_up > 0)
+        report_metric(t, "Upload", rx / 1e6, "Mbps", AT_LEAST, p->min_up / 1e6);
+    if (p->min_down > 0)
+        report_metric(t, "Download", down / 1e6, "Mbps", AT_LEAST, p->min_down / 1e6);
+    if (t->max_rtt >= 0)
+        report_metric(t, "RTT p95", rtt, "ms", search_strict_rtt(t) ? BELOW : AT_MOST, t->max_rtt);
+    if (p->jitter_ms > 0) {
+        report_metric(t, "Upload jitter", best >= 0 ? report_peak(a->jitter, a->runs) : a->jitter[k],
+                      "ms", AT_MOST, p->jitter_ms);
+        report_metric(t, "Download jitter", best >= 0 ? report_peak(a->down_jitter, a->runs) : a->down_jitter[k],
+                      "ms", AT_MOST, p->jitter_ms);
+    }
+    if (t->max_loss >= 0) {
+        report_metric(t, t->reverse ? "Download loss" : "Upload loss",
+                      best >= 0 ? report_peak(a->loss, a->runs) : a->loss[k], "%", AT_MOST, t->max_loss);
+        if (t->bidirectional)
+            report_metric(t, "Download loss", best >= 0 ? report_peak(a->down_loss, a->runs) : a->down_loss[k],
+                          "%", AT_MOST, t->max_loss);
+    }
+    iperf_printf(t, "\n%-21s%s\n\n[Analysis]\n", "Overall Result", result);
+    if (local)
+        iperf_printf(t, "- Local test only. Internet performance was not measured.\n");
+    if (best >= 0) {
+        iperf_printf(t, "- The tested path met the %s targets for %s.\n", service, quality);
+        if (!t->reverse && !t->bidirectional)
+            iperf_printf(t, "- Median upload was %.2fx the recommended video bitrate.\n", rx / p->min_up);
+        else {
+            if (p->min_up > 0)
+                iperf_printf(t, "- Upload margin above the minimum: %.3f Mbps.\n", (rx - p->min_up) / 1e6);
+            iperf_printf(t, "- Download margin above the minimum: %.3f Mbps.\n", (down - p->min_down) / 1e6);
+            if (valid)
+                iperf_printf(t, "- RTT p95 margin at the worst trial: %.3f ms.\n", t->max_rtt - rtt);
+        }
+        iperf_printf(t, "- The selected test load was %.3f Mbps%s (candidate #%d).\n",
+                     a->target / 1e6, t->bidirectional ? " per direction" : "", idx + 1);
+    } else {
+        iperf_printf(t, "- Showing the highest tested load, %.3f Mbps (trial %d).\n", a->target / 1e6, a->runs);
+        if (!uncertain && p->min_up > 0 && rx < p->min_up)
+            iperf_printf(t, "- Upload fell short by %.3f Mbps.\n", (p->min_up - rx) / 1e6);
+        if (!uncertain && p->min_down > 0 && down < p->min_down)
+            iperf_printf(t, "- Download fell short by %.3f Mbps.\n", (p->min_down - down) / 1e6);
+    }
+    if (at_max)
+        iperf_printf(t, "- All %d trials at the %g Mbps cap passed. Capacity may be higher.\n",
+                     SEARCH_RUNS, t->max_bitrate / 1e6);
+    cJSON_ArrayForEach(note, notes) {
+        const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(note, "code"));
+        const char *finding = cJSON_GetStringValue(cJSON_GetObjectItem(note, "finding"));
+        if (code && finding && strcmp(code, "qualified"))
+            iperf_printf(t, "- %s\n", finding);
+    }
+    report_settings(t, best >= 0, uncertain, rx);
+    iperf_printf(t, "\n[Recommendation]\n");
+    if (local)
+        iperf_printf(t, "- Retest with a remote server before using these settings.\n");
+    if (best >= 0 && !t->reverse && !t->bidirectional)
+        iperf_printf(t, "- Use the video bitrate above, not the test load.\n"
+                        "- Other devices sharing the connection can affect stability.\n");
+    /* 같은 조치 문장은 한 번만 (이유가 달라도 조치가 같을 수 있다) */
+    cJSON_ArrayForEach(note, notes) {
+        const char *action = cJSON_GetStringValue(cJSON_GetObjectItem(note, "action"));
+        cJSON *prev;
+        int dup = 0;
+        for (prev = notes->child; prev && prev != note; prev = prev->next)
+            if (action && !strcmp(action, cJSON_GetStringValue(cJSON_GetObjectItem(prev, "action"))))
+                dup = 1;
+        if (action && !dup)
+            iperf_printf(t, "- %s\n", action);
+    }
+    if (valid && best < 0 && t->max_rtt >= 0 && rtt > t->max_rtt)
+        iperf_printf(t, "- Check router QoS settings.\n- Compare with a closer test server.\n");
+    iperf_printf(t, "%s\n", line);
+    cJSON_Delete(summary);
 }
 
 /*
@@ -374,7 +913,26 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
     char *str;
     int i, k;
 
-    cJSON_AddNumberToObject(srch, "max_loss", test->max_loss);
+    /* --profile: 프리셋·방향·기준, 판정 상태와 권장 조치 */
+    if (test->profile) {
+        const struct search_profile *p = test->profile;
+        cJSON_AddStringToObject(srch, "profile", p->name);
+        cJSON_AddStringToObject(srch, "direction",
+                                test->bidirectional ? "up+down" : test->reverse ? "down" : "up");
+        if (p->min_up > 0)
+            cJSON_AddNumberToObject(srch, "min_upload_bps", p->min_up);
+        if (p->min_down > 0)
+            cJSON_AddNumberToObject(srch, "min_download_bps", p->min_down);
+        if (p->jitter_ms > 0)
+            cJSON_AddNumberToObject(srch, "max_jitter_ms", p->jitter_ms);
+        cJSON_AddBoolToObject(srch, "strict_rtt", search_strict_rtt(test));
+        cJSON_AddNumberToObject(srch, "payload_bytes", test->settings->blksize);
+        profile_guidance(test, c, n, best, srch);
+    }
+    if (test->max_loss >= 0)
+        cJSON_AddNumberToObject(srch, "max_loss", test->max_loss);
+    else
+        cJSON_AddNullToObject(srch, "max_loss");
     cJSON_AddNumberToObject(srch, "max_bitrate", (double) test->max_bitrate);
     if (test->max_rtt >= 0)
         cJSON_AddNumberToObject(srch, "max_rtt", test->max_rtt);
@@ -383,11 +941,9 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
         cJSON_AddNumberToObject(jc, "target_bits_per_second", c[i].target);
         cJSON_AddStringToObject(jc, "verdict", names[c[i].verdict]);
         if (c[i].verdict == VERDICT_FAIL)
-            cJSON_AddStringToObject(jc, "fail_reason", c[i].reason == REASON_LOSS ? "loss" :
-                                    c[i].reason == REASON_RTT ? "rtt" : "rate");
+            cJSON_AddStringToObject(jc, "fail_reason", search_reason_code(&c[i]));
         if (c[i].verdict == VERDICT_HOLD)
-            cJSON_AddStringToObject(jc, "hold_reason", c[i].reason == REASON_STEAL ? "steal" :
-                                    c[i].reason == REASON_RTT ? "rtt" : "sent_rate");
+            cJSON_AddStringToObject(jc, "hold_reason", search_reason_code(&c[i]));
         for (k = 0; k < c[i].runs; k++) {
             cJSON *jr = cJSON_CreateObject();
             cJSON_AddNumberToObject(jr, "sent_bits_per_second", c[i].sent[k]);
@@ -402,6 +958,16 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
                     cJSON_AddNullToObject(jr, "rtt_p95_ms");
                 cJSON_AddNumberToObject(jr, "rtt_replies", c[i].replies[k]);
             }
+            /* --profile: 지터, 양방향이면 다운로드 쪽 */
+            if (test->profile) {
+                cJSON_AddNumberToObject(jr, "jitter_ms", c[i].jitter[k]);
+                if (test->bidirectional) {
+                    cJSON_AddNumberToObject(jr, "download_sent_bps", c[i].down_sent[k]);
+                    cJSON_AddNumberToObject(jr, "download_received_bps", c[i].down[k]);
+                    cJSON_AddNumberToObject(jr, "download_lost_percent", c[i].down_loss[k]);
+                    cJSON_AddNumberToObject(jr, "download_jitter_ms", c[i].down_jitter[k]);
+                }
+            }
             cJSON_AddItemToArray(runs, jr);
         }
         cJSON_AddItemToObject(jc, "runs", runs);
@@ -411,6 +977,8 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
     }
     cJSON_AddItemToObject(srch, "candidates", cands);
     if (best >= 0) {
+        if (test->profile && test->bidirectional)
+            cJSON_AddNumberToObject(srch, "selected_median_download_bps", median3(c[best].down, c[best].runs));
         cJSON_AddNumberToObject(srch, "selected_target_bits_per_second", c[best].target);
         cJSON_AddNumberToObject(srch, "selected_median_received_bits_per_second", c[best].median);
     } else
@@ -424,6 +992,17 @@ search_print_json(struct iperf_test *test, struct search_cand *c, int n, int bes
     }
     cJSON_Delete(top);
     iflush(test);
+}
+
+/*
+ *   이분 탐색에서 "이 속도까지는 망이 버틴다"로 볼 후보: PASS, 또는 --profile의
+ *   최소 처리량 FAIL(up/down). 후자는 시험 부하가 서비스 요구량보다 낮을 뿐이라 위로 올라가야 한다.
+ */
+static int
+search_bound_ok(const struct search_cand *c)
+{
+    return c->verdict == VERDICT_PASS ||
+           (c->verdict == VERDICT_FAIL && (c->reason == REASON_UP || c->reason == REASON_DOWN));
 }
 
 int
@@ -456,7 +1035,7 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
      *                           SEARCH_MIN_BITRATE 아래로는 내려가지 않는다.
      */
     for (i = 0; i < 4; i++)
-        if (c[i].verdict == VERDICT_PASS)
+        if (search_bound_ok(&c[i]))
             top_pass = i;
     if (top_pass < 3) {
         lo = (top_pass < 0) ? 0 : c[top_pass].target;
@@ -467,7 +1046,7 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
             c[n].target = (lo + hi) / 2;
             if (search_test_cand(test, argc, argv, &c[n]) < 0)
                 return -1;
-            if (c[n].verdict == VERDICT_PASS)
+            if (search_bound_ok(&c[n]))
                 lo = c[n].target;
             else
                 hi = c[n].target;
@@ -484,10 +1063,12 @@ iperf_search_run(struct iperf_test *test, int argc, char **argv)
      *   상한 도달: 100% 후보(--max-bitrate)까지 합격하면 실제 한계는 상한보다 위일 수 있다.
      *   선택값이 상한일 때 그것을 회선 한계로 오해하지 않게 안내한다.
      */
-    at_max = (top_pass == 3);
+    at_max = (c[3].verdict == VERDICT_PASS);
 
     if (test->json_output)
         search_print_json(test, c, n, best, at_max);
+    else if (test->profile)
+        profile_report(test, c, n, best, at_max);
     else {
         /* 기준 설명: --max-rtt를 안 쓰면 원래 문구 그대로 */
         char crit[64];
