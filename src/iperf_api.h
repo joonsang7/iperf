@@ -118,6 +118,10 @@ typedef atomic_uint_fast64_t atomic_iperf_size_t;
  */
 #define OPT_SEARCH 37
 #define OPT_MAX_BITRATE 38
+/*
+ *   OPT_MAX_RTT : --max-rtt (탐색 합격 기준: 부하 중 RTT p95, ms)
+ */
+#define OPT_MAX_RTT 39
 
 /* states */
 #define TEST_START 1
@@ -477,6 +481,10 @@ enum {
     IESEARCHBITRATE = 45,   // --search cannot be used with -b
     IEMAXBITRATE = 46,      // --max-bitrate must be greater than 0
     IESEARCHBIDIR = 47,     // --search cannot be used with --bidir
+    /*
+     *   IEMAXRTT : --max-rtt 값이 숫자가 아니거나 범위(0 초과 SEARCH_MAX_RTT_MS 이하) 밖
+     */
+    IEMAXRTT = 48,          // --max-rtt must be greater than 0 ms
 
     /* Test errors */
     IENEWTEST = 100,        // Unable to create a new test (check perror)

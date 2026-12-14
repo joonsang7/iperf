@@ -202,6 +202,9 @@ const char usage_longstr[] = "Usage: iperf3 [-s|-c host] [options]\n"
                            "                            Each trial runs 5 sec unless -t is given;\n"
                            "                            use a longer -t for low rates or a small --max-loss\n"
                            "  --max-bitrate #[KMG]      upper limit of the bitrate search (used with --search)\n"
+                           /* --max-rtt 도움말: 생략하면 손실 기준만으로 탐색 */
+                           "  --max-rtt #               maximum acceptable RTT p95 (ms) under load,\n"
+                           "                            optional pass criterion for --search\n"
                            "  -w, --window    #[KMG]    set send/receive socket buffer sizes\n"
                            "                            (indirectly sets TCP window size)\n"
 

@@ -366,6 +366,10 @@ struct iperf_test
      */
     int       search;                           /* --search */
     iperf_size_t max_bitrate;                   /* --max-bitrate, bits/sec; 0 = off */
+    /*
+     *   max_rtt : 탐색 합격 기준 RTT p95 (ms). 0도 의미가 없어서 음수(-1) = 옵션 안 씀
+     */
+    double    max_rtt;                          /* --max-rtt, ms; negative = off */
     int	      verbose;                          /* -V option - verbose mode */
     int	      json_output;                      /* -J option - JSON output */
     int	      json_stream;                      /* --json-stream */
@@ -469,6 +473,11 @@ struct iperf_test
  *   5초: 수신/송신 비율 0.998, 탐색 결과가 10초 시험에서도 합격
  */
 #define SEARCH_DURATION 5
+/*
+ *   --max-rtt 상한 (ms). 10초보다 큰 RTT 기준은 실시간 서비스 판정에 의미가 없고,
+ *   프로브 응답 대기 시간을 무한정 늘리지 않으려고 막는다.
+ */
+#define SEARCH_MAX_RTT_MS 10000
 
 #define SEC_TO_NS 1000000000LL	/* too big for enum/const on some platforms */
 #define MAX_RESULT_STRING 4096
