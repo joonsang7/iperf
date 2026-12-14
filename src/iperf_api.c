@@ -119,7 +119,9 @@ usage()
 void
 usage_long(FILE *f)
 {
-    fprintf(f, usage_longstr, DEFAULT_NO_MSG_RCVD_TIMEOUT, UDP_RATE / (1024*1024), DEFAULT_PACING_TIMER, DURATION, DEFAULT_TCP_BLKSIZE / 1024, DEFAULT_UDP_BLKSIZE);
+    fprintf(f, usage_longstr, DEFAULT_NO_MSG_RCVD_TIMEOUT, UDP_RATE / (1024*1024),
+            DEFAULT_PACING_TIMER, DURATION, DEFAULT_TCP_BLKSIZE / 1024,
+            DEFAULT_UDP_BLKSIZE, DEFAULT_UDP_BLKSIZE);
 }
 
 
@@ -1137,6 +1139,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
          *   "search"      : 값 없는 스위치 (no_argument)
          *   "max-bitrate" : 값 필요 (예: --max-bitrate 100M)
          */
+        {"profile", required_argument, NULL, OPT_SEARCH_PROFILE},
         {"search", no_argument, NULL, OPT_SEARCH},
         {"max-bitrate", required_argument, NULL, OPT_MAX_BITRATE},
         {"window", required_argument, NULL, 'w'},
@@ -1211,6 +1214,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
     int flag;
     int portno;
     int blksize;
+    int length_set = 0;
     int server_flag, client_flag, rate_flag, duration_flag, rcv_timeout_flag, snd_timeout_flag;
     char *endptr;
 #if defined(HAVE_CPU_AFFINITY)
@@ -1419,6 +1423,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 		client_flag = 1;
                 break;
             case 'l':
+                length_set = 1;
                 blksize = unit_atoi(optarg);
                 if (i_errno != 0) {
                     return -1;
@@ -1474,6 +1479,28 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 /* 클라이언트 전용 옵션이라는 표시.
                  * 서버(-s)에서 이 옵션을 쓰면 뒤쪽 검사에서
                  * "client only" 오류로 막아준다 */
+                client_flag = 1;
+                break;
+            }
+            case OPT_SEARCH_PROFILE: {
+                /* GeForce NOW FHD60, YouTube Live H.264 FHD60, Zoom 1080p.
+                 * See TERMINAL.md for sources and measurement assumptions. */
+                static const struct search_profile profiles[] = {
+                    {"gaming",       0, 25e6,  80,  0, 1, -1},
+                    {"streaming", 17e6,    0,   0,  0, 0, -1},
+                    {"meeting",  3.8e6,  3e6, 150, 40, 0,  2},
+                };
+                if (test->profile) {
+                    i_errno = IESEARCHPROFILE;
+                    return -1;
+                }
+                for (size_t k = 0; k < sizeof(profiles)/sizeof(profiles[0]); k++)
+                    if (!strcmp(optarg, profiles[k].name))
+                        test->profile = &profiles[k];
+                if (!test->profile) {
+                    i_errno = IESEARCHPROFILE;
+                    return -1;
+                }
                 client_flag = 1;
                 break;
             }
@@ -1994,9 +2021,16 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         return -1;
     }
 
+    /* Resolve the length before GSO sizing and parameter exchange. Every
+     * search trial parses these same arguments, including in reverse mode. */
+    if (test->search && test->protocol->id == Pudp && length_set &&
+        blksize != DEFAULT_UDP_BLKSIZE) {
+        i_errno = IESEARCHLENGTH;
+        return -1;
+    }
     if (blksize == 0) {
 	if (test->protocol->id == Pudp)
-	    blksize = 0;	/* try to dynamically determine from MSS */
+	    blksize = DEFAULT_UDP_BLKSIZE;
 	else if (test->protocol->id == Psctp)
 	    blksize = DEFAULT_SCTP_BLKSIZE;
 	else
@@ -2038,6 +2072,10 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
      *   bidirectional             : 두 방향 손실을 어떻게 판정할지 미정이라 우선 막음 (-R은 허용)
      *   오류 문구는 main()이 iperf_strerror()로 출력한다.
      */
+    if (test->profile && !test->search) {
+        i_errno = IESEARCHPROFILE;
+        return -1;
+    }
     if (!test->search && (test->max_loss >= 0 || test->max_bitrate > 0)) {
         i_errno = IESEARCHONLY;
         return -1;
@@ -2047,7 +2085,24 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
             i_errno = IESEARCHUDP;
             return -1;
         }
-        if (test->max_loss < 0 || test->max_bitrate == 0) {
+        if (test->profile) {
+            if (test->bidirectional || test->reverse || test->settings->bytes ||
+                test->settings->blocks || test->diskfile_name || (duration_flag && test->duration < 1)) {
+                i_errno = IEPROFILEMODE;
+                return -1;
+            }
+            if (test->profile->rtt_ms) {
+                if (test->settings->domain == AF_INET6) {
+                    i_errno = IEPROFILEIP;
+                    return -1;
+                }
+                test->settings->domain = AF_INET;
+            }
+            if (test->max_loss < 0)
+                test->max_loss = test->profile->loss_pct;
+            if (!test->max_bitrate)
+                test->max_bitrate = 100000000;
+        } else if (test->max_loss < 0 || test->max_bitrate == 0) {
             i_errno = IESEARCHARGS;
             return -1;
         }
@@ -2058,6 +2113,12 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         if (test->bidirectional) {
             i_errno = IESEARCHBIDIR;
             return -1;
+        }
+        if (test->profile && test->profile->min_down) {
+            if (test->profile->min_up)
+                iperf_set_test_bidirectional(test, 1);
+            else
+                iperf_set_test_reverse(test, 1);
         }
         /* -t·-n·-k를 안 줬으면 탐색용 기본 시험 시간. 기본 10초면 시험이 20회 안팎이라 몇 분 걸림 */
         if (!duration_flag && test->settings->bytes == 0 && test->settings->blocks == 0)
@@ -3584,6 +3645,8 @@ iperf_defaults(struct iperf_test *testp)
     testp->settings->rate = 0;
     /* --max-loss 옵션의 프로그램 시작 시 기본값: 옵션 꺼짐.
      * 0으로 두면 "손실 0% 허용"과 구분이 안 돼서 -1을 쓴다. */
+    testp->profile = NULL;
+    testp->search_echo = NULL;
     testp->max_loss = -1;
     /* --search, --max-bitrate 기본값: 둘 다 꺼짐 */
     testp->search = 0;
@@ -3908,6 +3971,8 @@ iperf_reset_test(struct iperf_test *test)
     test->bidirectional = 0;
      /* 서버는 시험이 끝나면 이 함수로 설정을 초기화하고 다음 손님을 기다린다.
      * 여기서 지우지 않으면 이전 클라이언트의 값이 다음 시험에 남아버린다. */
+    test->profile = NULL;
+    test->search_echo = NULL;
     test->max_loss = -1;
     /* --search, --max-bitrate도 이전 시험 값이 남지 않게 초기화 */
     test->search = 0;

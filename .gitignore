@@ -33,3 +33,8 @@ examples/mis
 .vscode/
 doxygen-out/
 CLAUDE.local.md
+
+# Local QoS tools
+/qos-auto/qos
+/qos-auto/qos-web
+/qos-auto/qos-term

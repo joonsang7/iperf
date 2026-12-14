@@ -6,7 +6,13 @@
 #ifndef __IPERF_SEARCH_H
 #define __IPERF_SEARCH_H
 
-#include "iperf.h"
+struct iperf_test;
+
+/* Shared UDP wire format and sampler for qos-auto and --search. */
+enum { IPERF_ECHO_PORT = 5202, IPERF_ECHO_MAGIC = 0x514f5331,
+       IPERF_ECHO_COUNT = 40, IPERF_ECHO_MIN_PCT = 95, IPERF_ECHO_TIMEOUT = 500 };
+int iperf_echo_sample(int fd, double first_ms, double interval_ms, double *samples,
+                      void (*notify)(double, int));
 
 /*
  *   test       : 옵션 파싱이 끝난 클라이언트 test (test->search == 1). 출력·기준값용

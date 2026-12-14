@@ -513,29 +513,11 @@ iperf_connect(struct iperf_test *test)
 	printf("Control connection MSS %d\n", test->ctrl_sck_mss);
     }
 
-    /*
-     * If we're doing a UDP test and the block size wasn't explicitly
-     * set, then use the known MSS of the control connection to pick
-     * an appropriate default.  If we weren't able to get the
-     * MSS for some reason, then default to something that should
-     * work on non-jumbo-frame Ethernet networks.  The goal is to
-     * pick a reasonable default that is large but should get from
-     * sender to receiver without any IP fragmentation.
-     *
-     * We assume that the control connection is routed the same as the
-     * data packets (thus has the same PMTU).  Also in the case of
-     * --reverse tests, we assume that the MTU is the same in both
-     * directions.  Note that even if the algorithm guesses wrong,
-     * the user always has the option to override.
-     */
+    /* Keep the same payload on loopback, Wi-Fi and remote paths. CLI tests
+     * already have a length, but libiperf callers may leave it unset. */
     if (test->protocol->id == Pudp) {
 	if (test->settings->blksize == 0) {
-	    if (test->ctrl_sck_mss) {
-		test->settings->blksize = test->ctrl_sck_mss;
-	    }
-	    else {
-		test->settings->blksize = DEFAULT_UDP_BLKSIZE;
-	    }
+	    test->settings->blksize = DEFAULT_UDP_BLKSIZE;
 	    if (test->verbose) {
 		printf("Setting UDP block size to %d\n", test->settings->blksize);
 	    }

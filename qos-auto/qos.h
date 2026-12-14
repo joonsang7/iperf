@@ -3,12 +3,14 @@
 #include <stdint.h>
 #include <netinet/in.h>
 #include "cjson.h"
+#include "iperf_search.h"
 
-enum { TRIALS = 3, STAGES = 5, SECONDS = 5, PAYLOAD = 1200,
-       LOAD_PORT = 5201, ECHO_PORT = 5202, PROBES = 40,
-       PROBE_INTERVAL_MS = 75, TIMEOUT_MS = 500, WARMUP_MS = 750 };
+enum { TRIALS = 3, STAGES = 5, SECONDS = 5,
+       LOAD_PORT = 5201, ECHO_PORT = IPERF_ECHO_PORT, PROBES = IPERF_ECHO_COUNT,
+       MIN_REPLY_PCT = IPERF_ECHO_MIN_PCT, TOTAL_PROBES = PROBES * TRIALS,
+       PROBE_INTERVAL_MS = 75, TIMEOUT_MS = IPERF_ECHO_TIMEOUT, WARMUP_MS = 750 };
 typedef struct {
-    double sent, received, loss; /* bits/s, bits/s, receiver loss in percent */
+    double sent, received, loss, jitter; /* bits/s, bits/s, receiver loss in %, jitter in ms */
 } Load;
 typedef struct {
     double ms[PROBES]; /* negative means deadline expired */
@@ -36,12 +38,15 @@ const cJSON *field(const cJSON *obj, const char *key);
 double number(const cJSON *node, double min, double max);
 cJSON *make_plan(const Plan *plan);
 Plan parse_plan(const cJSON *json);
-void scan(Plan *plan, uint64_t cap, const char *output);
-void scan_auto(Plan *plan, uint64_t optional_cap, const char *output);
+void plan_from_search(const char *path, double rtt_limit, const char *output);
 void profile(const char *plan_path, const char *output);
 void compare(const char *before, const char *after);
 void plot(const char *before, const char *after, const char *output);
 void print_rtt_chart(const Plan *plan, const double before[STAGES], const double after[STAGES]);
 void save_rtt_svg(const char *path, const Plan *plan,
                   const double before[STAGES], const double after[STAGES]);
+struct iperf_test;
+void interval_event(struct iperf_test *, char *);
+void publish(const char *kind, const cJSON *data, int stage);
+void attach_history(cJSON *result);
 #endif

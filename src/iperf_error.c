@@ -218,6 +218,15 @@ iperf_strerror(int int_errno)
             snprintf(errstr, len, "--max-loss must be between 0 and 100");
             break;
         /* --search 옵션 조합 오류 문구 (번호 정의는 iperf_api.h) */
+        case IESEARCHPROFILE:
+            snprintf(errstr, len, "use --profile once with --search -u: gaming, streaming or meeting");
+            break;
+        case IEPROFILEIP:
+            snprintf(errstr, len, "gaming and meeting require IPv4 UDP echo; omit -6");
+            break;
+        case IEPROFILEMODE:
+            snprintf(errstr, len, "--profile controls direction; omit -R/--bidir and use timed tests (-t >= 1), without -n/-k/-F");
+            break;
         case IESEARCHUDP:
             snprintf(errstr, len, "--search requires UDP (-u)");
             break;
@@ -235,6 +244,10 @@ iperf_strerror(int int_errno)
             break;
         case IESEARCHBIDIR:
             snprintf(errstr, len, "--search cannot be used with --bidir");
+            break;
+        case IESEARCHLENGTH:
+            snprintf(errstr, len, "--search requires a %d-byte UDP payload (omit -l or use -l %d)",
+                     DEFAULT_UDP_BLKSIZE, DEFAULT_UDP_BLKSIZE);
             break;
         case IESETCLIENTAUTH:
             snprintf(errstr, len, "you must specify a username, password, and path to a valid RSA public key");

@@ -63,7 +63,7 @@ typedef atomic_uint_fast64_t atomic_iperf_size_t;
 #define Ptcp SOCK_STREAM
 #define Pudp SOCK_DGRAM
 #define Psctp 12
-#define DEFAULT_UDP_BLKSIZE 1460 /* default is dynamically set, else this */
+#define DEFAULT_UDP_BLKSIZE 1200 /* UDP payload in bytes, fixed for --search and QoS */
 #define DEFAULT_TCP_BLKSIZE (128 * 1024)  /* default read/write block size */
 #define DEFAULT_SCTP_BLKSIZE (64 * 1024)
 #define DEFAULT_PACING_TIMER 1000
@@ -118,6 +118,7 @@ typedef atomic_uint_fast64_t atomic_iperf_size_t;
  */
 #define OPT_SEARCH 37
 #define OPT_MAX_BITRATE 38
+#define OPT_SEARCH_PROFILE 39
 
 /* states */
 #define TEST_START 1
@@ -477,6 +478,10 @@ enum {
     IESEARCHBITRATE = 45,   // --search cannot be used with -b
     IEMAXBITRATE = 46,      // --max-bitrate must be greater than 0
     IESEARCHBIDIR = 47,     // --search cannot be used with --bidir
+    IESEARCHLENGTH = 48,    // --search uses a fixed UDP payload
+    IESEARCHPROFILE = 49,
+    IEPROFILEMODE = 50,
+    IEPROFILEIP = 51,
 
     /* Test errors */
     IENEWTEST = 100,        // Unable to create a new test (check perror)

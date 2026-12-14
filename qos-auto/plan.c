@@ -75,7 +75,7 @@ cJSON *make_plan(const Plan *p)
     cJSON_AddNumberToObject(j, "load_port", LOAD_PORT);
     cJSON_AddNumberToObject(j, "echo_port", ECHO_PORT);
     cJSON_AddNumberToObject(j, "streams", 1);
-    cJSON_AddNumberToObject(j, "payload_bytes", PAYLOAD);
+    cJSON_AddNumberToObject(j, "payload_bytes", DEFAULT_UDP_BLKSIZE);
     cJSON_AddNumberToObject(j, "load_seconds", SECONDS);
     cJSON_AddNumberToObject(j, "trials", TRIALS);
     cJSON_AddNumberToObject(j, "probes_per_trial", PROBES);
@@ -95,6 +95,61 @@ static void get_ip(const cJSON *j, const char *key, char *out)
     if (!s || !address_ok(s)) die("invalid plan IP");
     strcpy(out, s);
 }
+
+/* 탐색이나 후보 재선택 없이 --search가 선택한 목표만 5단계로 나눈다. */
+void plan_from_search(const char *path, double rtt_limit, const char *output)
+{
+    cJSON *root = read_json(path);
+    const cJSON *search = field(root, "search");
+    const cJSON *selected = field(search, "selected_target_bits_per_second");
+    if (cJSON_IsNull(selected)) die("no passing candidate in search; no plan written");
+    double target = number(selected, STAGES - 1, 1e10);
+    number(field(search, "max_bitrate"), target, (double)UINT64_MAX);
+    const cJSON *candidates = field(search, "candidates");
+    if (!cJSON_IsArray(candidates)) die("invalid search candidates");
+    const cJSON *candidate;
+    cJSON_ArrayForEach(candidate, candidates) {
+        const char *verdict = cJSON_GetStringValue(field(candidate, "verdict"));
+        if (verdict && !strcmp(verdict, "PASS") &&
+            cJSON_Compare(field(candidate, "target_bits_per_second"), selected, 1))
+            break;
+    }
+    if (!candidate) die("selected target does not match a passing candidate");
+
+    if (!cJSON_HasObjectItem(search, "local_host") || !cJSON_HasObjectItem(search, "remote_host"))
+        die("missing connection addresses; rerun the updated iperf3 --search -J on a stable IPv4 path");
+    const char *direction = cJSON_GetStringValue(cJSON_GetObjectItem(search, "direction"));
+    if (direction && strcmp(direction, "up"))
+        die("a QoS load plan requires upload-only search results");
+    if (cJSON_IsNull(field(search, "max_loss")))
+        die("specify --max-loss when creating a QoS load plan from a streaming search");
+    if (!cJSON_IsFalse(field(search, "reverse")))
+        die("profile requires a forward search without -R");
+    if (number(field(search, "streams"), 1, INT32_MAX) != 1)
+        die("profile requires a single stream (-P 1)");
+    if (number(field(search, "server_port"), 1, 65535) != LOAD_PORT)
+        die("profile requires the default server port (-p 5201)");
+    if (number(field(search, "payload_bytes"), 1, 65535) != DEFAULT_UDP_BLKSIZE) {
+        fprintf(stderr, "Expected a %d-byte UDP payload. ", DEFAULT_UDP_BLKSIZE);
+        die("rerun --search with the matching length before creating a plan");
+    }
+
+    Plan p = {.rtt_limit = rtt_limit};
+    get_ip(search, "local_host", p.client);
+    get_ip(search, "remote_host", p.server);
+    p.loss_limit = number(field(search, "max_loss"), 0, 100);
+    /* libiperf는 단일 스트림에 정수 bit/s를 설정한다. */
+    for (int i = 0; i < STAGES; ++i) p.rate[i] = (uint64_t)target * i / (STAGES - 1);
+    cJSON_Delete(root);
+    cJSON *plan = make_plan(&p);
+    save_json(output, plan);
+    publish("plan", plan, 0);
+    cJSON_Delete(plan);
+    printf("Selected target %.4f Mbps, %s -> %s, loss <= %g%%, RTT p95 <= %g ms\n",
+           p.rate[STAGES-1] / 1e6, p.client, p.server, p.loss_limit, p.rtt_limit);
+    printf("Saved plan: %s\n", output);
+}
+
 Plan parse_plan(const cJSON *j)
 {
     Plan p = {0};
@@ -109,10 +164,15 @@ Plan parse_plan(const cJSON *j)
         if (floor(n) != n) die("expected integer bps");
         p.rate[i] = (uint64_t)n;
     }
-    if (!p.rate[4]) die("invalid selected rate");
+    if (!p.rate[STAGES-1]) die("invalid selected rate");
     for (int i = 0; i < STAGES; ++i)
-        if (p.rate[i] != p.rate[4] * i / 4) die("invalid load grid");
+        if (p.rate[i] != p.rate[STAGES-1] * i / (STAGES-1)) die("invalid load grid");
     cJSON *expected = make_plan(&p);
+    /* Older terminal exports include the search trace inside the plan.
+     * It is metadata only. Still require every measurement setting to match. */
+    const cJSON *history = cJSON_GetObjectItemCaseSensitive(j, "scan_history");
+    if (cJSON_IsArray(history))
+        cJSON_AddItemReferenceToObject(expected, "scan_history", (cJSON *)history);
     if (!cJSON_Compare(expected, j, 1)) die("incompatible plan, libiperf version or test settings");
     cJSON_Delete(expected);
     return p;

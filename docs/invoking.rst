@@ -365,11 +365,22 @@ the executable.
    
           -l, --length n[KMGT]
                  Set  the  length of the buffer to read or write.  For TCP tests,
-                 the default value is 128KB.  In the case of UDP, iperf3 tries to
-                 dynamically determine a reasonable sending  size  based  on  the
-                 path  MTU;  if that cannot be determined it uses 1460 bytes as a
-                 sending size.  For SCTP tests, the default size is 64KB.
-   
+                 the default value is 128KB. UDP tests default to a 1200-byte
+                 payload, excluding UDP and IP headers. Ordinary UDP tests
+                 accept other lengths. UDP rate searches with --search require
+                 1200 bytes for every trial. For SCTP tests, the default size
+                 is 64KB.
+
+          --profile name
+                 Use with -u --search (default cap 100 Mbps per direction).
+                 gaming checks GeForce NOW 1080p60 download (25 Mbps, RTT p95
+                 below 80 ms). streaming checks YouTube Live H.264 1080p60
+                 upload (17 Mbps). meeting checks Zoom 1080p simultaneous
+                 upload/download (3.8/3 Mbps), RTT p95 <=150 ms, jitter <=40 ms
+                 and loss <=2%. Only meeting has a default loss limit.
+                 Use --max-loss to set a custom limit. gaming and meeting
+                 require an IPv4 qos echo responder on UDP 5202.
+
           --cport port
                  Bind data streams to a specific TCP or UDP client port (for  TCP
                  and UDP only, default is to use an ephemeral port).

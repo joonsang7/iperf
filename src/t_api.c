@@ -57,6 +57,72 @@ int test_iperf_set_mss(struct iperf_test *test)
     return 0;
 }
 
+/* Check the CLI defaults without opening a data connection. */
+static void
+test_udp_length(void)
+{
+    struct {
+        char *args[16];
+        int expected;
+    } cases[] = {
+        {{"iperf3", "-c", "127.0.0.1"}, DEFAULT_TCP_BLKSIZE},
+        {{"iperf3", "-c", "127.0.0.1", "-u"}, 1200},
+        {{"iperf3", "-c", "127.0.0.1", "-u", "-l", "1400"}, 1400},
+        {{"iperf3", "-c", "127.0.0.1", "-u", "--search",
+          "--max-loss", "1", "--max-bitrate", "30M"}, 1200},
+        {{"iperf3", "-c", "127.0.0.1", "-u", "-R", "-P", "2",
+          "--search", "--max-loss", "1", "--max-bitrate", "30M"}, 1200},
+        {{"iperf3", "-c", "127.0.0.1", "-u", "-R", "-P", "2", "--length", "1200",
+          "--search", "--max-loss", "1", "--max-bitrate", "30M"}, 1200},
+        {{"iperf3", "-c", "127.0.0.1", "-u", "--search",
+          "--max-loss", "1", "--max-bitrate", "30M", "-l", "1400"}, -1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct iperf_test *test = iperf_new_test();
+        int argc = 0;
+        assert(test != NULL);
+        iperf_defaults(test);
+        while (cases[i].args[argc])
+            argc++;
+        int rc = iperf_parse_arguments(test, argc, cases[i].args);
+        if (cases[i].expected < 0) {
+            assert(rc < 0 && i_errno == IESEARCHLENGTH);
+        } else {
+            assert(rc == 0);
+            assert(iperf_get_test_blksize(test) == cases[i].expected);
+        }
+        iperf_free_test(test);
+    }
+}
+
+static void
+test_profiles(void)
+{
+    char *names[] = {"gaming", "streaming", "meeting"};
+    for (int i = 0; i < 3; i++) {
+        char *args[] = {"iperf3", "-c", "127.0.0.1", "-u", "--profile", names[i], "--search",
+                        "--max-loss", "0.3", "--max-bitrate", "45M", NULL};
+        for (int argc = 7; argc <= 11; argc += 4) {
+            struct iperf_test *test = iperf_new_test();
+            assert(test);
+            iperf_defaults(test);
+            int rc = iperf_parse_arguments(test, argc, args);
+            assert(rc == 0);
+            const struct search_profile *p = test->profile;
+            assert(p && !strcmp(p->name, names[i]));
+            assert(test->reverse == (i == 0) && test->bidirectional == (i == 2));
+            assert(test->max_bitrate == (argc == 7 ? 100000000 : 45000000));
+            assert(test->max_loss == (argc == 7 ? (i == 2 ? 2 : -1) : 0.3));
+            assert(p->min_up == (i == 0 ? 0 : i == 1 ? 17e6 : 3.8e6));
+            assert(p->min_down == (i == 0 ? 25e6 : i == 1 ? 0 : 3e6));
+            assert(p->rtt_ms == (i == 0 ? 80 : i == 1 ? 0 : 150));
+            assert(p->strict_rtt == (i == 0));
+            assert(p->jitter_ms == (i == 2 ? 40 : 0));
+            iperf_free_test(test);
+        }
+    }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -83,6 +149,8 @@ main(int argc, char **argv)
     ret += test_iperf_set_mss(test);
 
     iperf_free_test(test);
+    test_profiles();
+    test_udp_length();
 
     if (ret != 0)
     {

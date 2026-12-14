@@ -4,12 +4,13 @@
 #include <math.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
 /* Three network-order words. Only echo exact requests from the chosen peer. */
-enum { MAGIC = 0x514f5331 };
+enum { MAGIC = IPERF_ECHO_MAGIC };
 double now_ms(void)
 {
     struct timespec ts;
@@ -83,44 +84,17 @@ void echo_server(const char *bind_ip, const char *peer)
             (void)sendto(fd, words, 12, 0, (struct sockaddr *)&from, size);
     }
 }
+static void report_echo(double ms, int seq)
+{
+    cJSON *value = cJSON_CreateNumber(ms);
+    if (value) publish("echo", value, seq);
+    cJSON_Delete(value);
+}
+
 void probe(const Plan *p, double anchor, Rtt *out)
 {
-    double sent[PROBES];
-    uint32_t token = (uint32_t)(uint64_t)(anchor * 1000) ^ (uint32_t)getpid();
-    double first = anchor + WARMUP_MS;
-    int next = 0;
-    out->ok = 0;
-    for (int i = 0; i < PROBES; i++) out->ms[i] = -1;
     int fd = udp_connect(p->server, p->client);
-    if (fd < 0) { perror("probe connect"); return; }
-    for (;;) {
-        double now = now_ms();
-        if (next < PROBES && now >= first + next * PROBE_INTERVAL_MS) {
-            /* A stalled sender must not catch up by emitting a burst. */
-            if (now - (first + next * PROBE_INTERVAL_MS) >= PROBE_INTERVAL_MS) break;
-            uint32_t msg[3] = {htonl(MAGIC), htonl(token), htonl((uint32_t)next)};
-            sent[next] = now_ms();
-            if (send(fd, msg, sizeof(msg), 0) != sizeof(msg)) { perror("probe send"); break; }
-            next++;
-        }
-        double wake = next < PROBES ? first + next * PROBE_INTERVAL_MS :
-                                      sent[PROBES - 1] + TIMEOUT_MS;
-        if (next == PROBES && now_ms() >= wake) { out->ok = 1; break; }
-        struct pollfd pollfd = {fd, POLLIN, 0};
-        int ready = poll(&pollfd, 1, (int)ceil(fmax(0, wake - now_ms())));
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0) { perror("probe poll"); break; }
-        if (ready > 0) {
-            uint32_t msg[4];
-            ssize_t len = recv(fd, msg, sizeof(msg), 0);
-            double received = now_ms();
-            if (len < 0) { perror("probe receive"); break; }
-            if (len != 12 || ntohl(msg[0]) != MAGIC || ntohl(msg[1]) != token) continue;
-            uint32_t seq = ntohl(msg[2]);
-            if (seq < (uint32_t)next && out->ms[seq] < 0 &&
-                received - sent[seq] <= TIMEOUT_MS)
-                out->ms[seq] = received - sent[seq];
-        }
-    }
-    close(fd);
+    out->ok = iperf_echo_sample(fd, anchor + WARMUP_MS, PROBE_INTERVAL_MS, out->ms,
+                                getenv("QOS_TERMINAL") ? report_echo : NULL);
+    if (fd >= 0) close(fd);
 }

@@ -21,7 +21,7 @@ static void started(struct iperf_test *test)
     current->start = now_ms();
     current->created = pthread_create(&current->thread, NULL, sample, current) == 0;
 }
-static void quiet(struct iperf_test *test, char *json) { (void)test; (void)json; }
+
 int load_ok(double actual, uint64_t target)
 {
     return fabs(actual - (double)target) <= 0.05 * target;
@@ -50,10 +50,16 @@ void measure(const Plan *p, uint64_t bps, Load *out, Rtt *rtt)
     iperf_set_test_connect_timeout(test, 4000);
     iperf_set_test_rate(test, bps);
     iperf_set_test_duration(test, SECONDS);
-    iperf_set_test_blksize(test, PAYLOAD);
+    iperf_set_test_blksize(test, DEFAULT_UDP_BLKSIZE);
     iperf_set_test_num_streams(test, 1);
     iperf_set_test_json_output(test, 1);
-    iperf_set_test_json_callback(test, quiet);
+    iperf_set_test_json_callback(test, interval_event);
+    if (getenv("QOS_EVENTS")) {
+        iperf_set_test_stats_interval(test, 0.2);
+        iperf_set_test_reporter_interval(test, 0.2);
+        iperf_set_test_json_stream(test, 1);
+        iperf_set_test_json_stream_full_output(test, 1);
+    }
     Worker w = {.plan=p, .out=rtt};
     if (rtt) {
         current = &w;
@@ -72,6 +78,8 @@ void measure(const Plan *p, uint64_t bps, Load *out, Rtt *rtt)
     out->sent = number(field(sender, "bits_per_second"), 0, 1e15);
     out->received = number(field(receiver, "bits_per_second"), 0, 1e15);
     out->loss = number(field(receiver, "lost_percent"), 0, 100);
+    const cJSON *jitter = cJSON_GetObjectItemCaseSensitive(receiver, "jitter_ms");
+    out->jitter = jitter ? number(jitter, 0, 1e9) : NAN;
     cJSON_Delete(root);
     iperf_free_test(test);
 }

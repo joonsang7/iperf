@@ -9,8 +9,6 @@ typedef struct {
     int replies, rate_valid;
 } Stats;
 
-enum { MIN_REPLY_PCT = 95, TOTAL_PROBES = PROBES * TRIALS };
-
 /* RTT 판정에 필요한 표본을 확보하도록 단계별 응답률이 95% 이상인지 확인한다. */
 static int enough_replies(const Stats *s)
 {
@@ -81,6 +79,7 @@ void profile(const char *plan_path, const char *output)
     char client[INET_ADDRSTRLEN];
     if (source_address(p.server, client) || strcmp(client, p.client))
         die("client address differs from the saved plan");
+    publish("profile", plan_json, 0);
     cJSON *result = cJSON_CreateObject();
     cJSON_AddStringToObject(result, "schema", "iperf-qos-profile-v1");
     cJSON_AddItemToObject(result, "plan", plan_json);
@@ -96,16 +95,24 @@ void profile(const char *plan_path, const char *output)
                    i*25,p.rate[i]/1e6,t+1,TRIALS);
             Rtt rtt;
             Load load;
+            if (getenv("QOS_TERMINAL")) {
+                cJSON *attempt = cJSON_CreateNumber(t + 1);
+                publish("start_trial", attempt, i);
+                cJSON_Delete(attempt);
+            }
             measure(&p,p.rate[i],&load,&rtt);
             cJSON *row = cJSON_CreateObject();
             cJSON_AddItemToArray(trials, row);
             cJSON_AddNumberToObject(row,"sent_bps",load.sent);
             cJSON_AddNumberToObject(row,"received_bps",load.received);
             cJSON_AddNumberToObject(row,"loss_pct",load.loss);
+            if (p.rate[i] && isfinite(load.jitter))
+                cJSON_AddNumberToObject(row,"jitter_ms",load.jitter);
             cJSON *samples = cJSON_AddArrayToObject(row,"rtt_ms");
             for (int k = 0; k < PROBES; k++)
                 cJSON_AddItemToArray(samples, rtt.ms[k] < 0 ? cJSON_CreateNull() :
                                                               cJSON_CreateNumber(rtt.ms[k]));
+            publish("trial", row, i);
             sleep_ms(200);
         }
         Stats s = summarize(stage, p.rate[i]);
@@ -115,7 +122,9 @@ void profile(const char *plan_path, const char *output)
         if (i > 0 && isfinite(idle_p95) && enough_replies(&s) && s.rate_valid)
             printf("  RTT p95 change from idle: %+.3f ms\n", s.p95 - idle_p95);
     }
+    attach_history(result);
     save_json(output,result);
+    publish("saved", plan_json, 0);
     cJSON_Delete(result);
 }
 static const cJSON *get_stages(const cJSON *j)

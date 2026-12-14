@@ -301,6 +301,14 @@ enum debug_level {
 };
 
 
+struct search_profile {
+    const char *name;
+    double min_up, min_down;  /* receiver goodput in bits/s */
+    double rtt_ms, jitter_ms; /* zero means no corresponding test */
+    int strict_rtt;
+    double loss_pct;          /* negative means no limit */
+};
+
 struct iperf_test
 {
     pthread_mutex_t print_mutex;
@@ -450,6 +458,10 @@ struct iperf_test
     /* Server output (use on server side only) */
     TAILQ_HEAD(iperf_textlisthead, iperf_textline) server_output_list;
 
+    /* Borrowed by the interval callback during one --search trial. */
+    struct search_view *search_view;
+    const struct search_profile *profile;
+    struct search_echo *search_echo;
 };
 
 /* default settings */
