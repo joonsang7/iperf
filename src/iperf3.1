@@ -406,6 +406,142 @@ client.
 Test in both directions (normal and reverse), with both the client and
 server sending and receiving data simultaneously
 .TP
+.BR --search
+UDP only: search for the highest bitrate that meets the pass criteria,
+instead of running a single test.
+Requires
+.B --max-loss
+and
+.BR --max-bitrate ,
+unless
+.B --profile
+is given.
+The client runs a series of ordinary UDP tests against the same server:
+first at 25, 50, 75 and 100% of
+.BR --max-bitrate ,
+then a binary search between the highest passing and the lowest
+failing rate until the gap is at most 5% of the failing rate.
+Each rate is tested three times, 5 seconds each unless
+.BR -t ,
+.B -n
+or
+.B -k
+is given.
+A rate passes if all three trials pass; the result is the passing rate
+with the highest median received bitrate.
+A trial fails with reason
+.I loss
+if the receiver's packet loss exceeds
+.BR --max-loss ,
+.I rate
+if the received bitrate is below sent bitrate \(mu (1 \- loss) \(mu 0.98
+(packets queued instead of dropped), or
+.I rtt
+if the RTT p95 exceeds
+.BR --max-rtt .
+A trial is put on hold if the actual sending rate is more than 5% off
+the target, if CPU steal time on the client exceeds 5% (Linux only),
+or if too few RTT probe replies arrive.
+A search takes about 1\-3 minutes.
+Cannot be combined with
+.B -b
+or
+.BR --bidir ;
+with
+.B -R
+the download direction is searched.
+With
+.BR -J ,
+the results are reported in a
+.I search
+object.
+.TP
+.BR --max-loss " \fIn\fR"
+Maximum acceptable packet loss in percent (0\-100, fractions allowed),
+used as the pass criterion of
+.BR --search .
+UDP only.
+.TP
+.BR --max-bitrate " \fIn\fR[KMGT]"
+Upper limit of the bitrate search, in the same format as
+.BR -b .
+Must be greater than zero and is used with
+.BR --search .
+.TP
+.BR --max-rtt " \fIn\fR"
+Optional pass criterion of
+.BR --search :
+maximum acceptable RTT p95 under load, in milliseconds
+(greater than 0 and at most 10000).
+While each trial sends its load, the client sends a 12-byte UDP probe
+every 75 ms to the server port + 1 (5202 by default) and measures the
+round-trip time.
+The server answers probes only during tests that use this option, and
+only from the client's address; a firewall must allow this UDP port.
+If no probe reply arrives, the search stops with an error rather than
+dropping the criterion.
+.TP
+.BR --profile " \fIname\fR"
+Preset for
+.B --search
+that judges whether the path is suitable for an application.
+The preset sets the direction, the criteria and a 100 Mbit/s cap per
+direction, and uses a 1200-byte UDP payload unless
+.B -l
+is given.
+Values given with
+.BR --max-loss ,
+.B --max-rtt
+or
+.B --max-bitrate
+override the preset.
+The result is reported as SUITABLE, INCONCLUSIVE or UNSUITABLE with
+reasons and suggested actions.
+.RS
+.TP
+.B gaming
+download (as with
+.BR -R ),
+at least 25 Mbit/s, RTT p95 below 80 ms (cloud gaming, 1080p60)
+.TP
+.B streaming
+upload, at least 17 Mbit/s (live streaming, 1080p60 H.264)
+.TP
+.B meeting
+both directions (as with
+.BR --bidir ),
+at least 3.8 Mbit/s up and 3 Mbit/s down, RTT p95 at most 150 ms,
+jitter at most 40 ms, loss at most 2% (video call)
+.RE
+.IP
+Requires
+.B --search
+and
+.BR -u ;
+cannot be combined with
+.BR -R ,
+.BR --bidir ,
+.BR -n ,
+.BR -k ,
+.B -F
+or
+.BR "-t 0" .
+.TP
+.BR --live
+With
+.BR --search ,
+redraw a live view in the terminal during the search: a bitrate graph
+updated every 0.2 seconds, the progress, the best rate so far, the last
+trial's loss and RTT, and the trial table.
+Unless
+.B --profile
+is given, the result chart is printed below the view when the search
+ends.
+Requires output to a terminal; cannot be used with
+.BR -J ,
+.B --logfile
+or redirected output.
+.TP
 .BR -w ", " --window " \fIn\fR[KMGT]"
 Set t he socket buffer size / window size.
 This value gets sent to the server and used on that side too;
@@ -550,6 +686,32 @@ credentials
 (if built with OpenSSL support).
 
 .SH EXAMPLES
+.SS "UDP bitrate search"
+Find the highest UDP bitrate up to 100 Mbit/s with at most 1% loss:
+.sp
+.nf
+    iperf3 -c server -u --search --max-loss 1 --max-bitrate 100M
+.fi
+.sp
+Also require an RTT p95 of at most 50 ms under load, with a live view:
+.sp
+.nf
+    iperf3 -c server -u --search --max-loss 1 --max-bitrate 100M \\
+        --max-rtt 50 --live
+.fi
+.sp
+Check whether the path is suitable for video calls:
+.sp
+.nf
+    iperf3 -c server -u --search --profile meeting
+.fi
+.PP
+When the search ends, a chart lists each tested rate with its received
+bitrate, maximum loss and verdict, followed by a line such as
+.sp
+.nf
+    Selected target 48.44 Mbit/s; median received 48.44 Mbit/s (loss <= 1%)
+.fi
 .SS "Authentication - RSA Keypair"
 The authentication feature of iperf3 requires an RSA public keypair.
 The public key is used to encrypt the authentication token containing the
