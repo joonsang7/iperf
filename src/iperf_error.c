@@ -239,6 +239,9 @@ iperf_strerror(int int_errno)
         case IEPROFILE:
             snprintf(errstr, len, "--profile requires --search -u and one of: gaming, streaming, meeting (use once)");
             break;
+        case IELIVE:
+            snprintf(errstr, len, "--live requires --search and a terminal (not -J, --logfile or redirected output)");
+            break;
         case IEPROFILEMODE:
             snprintf(errstr, len, "--profile sets the direction itself; omit -R/--bidir and use timed tests (-t >= 1) without -n/-k/-F");
             break;

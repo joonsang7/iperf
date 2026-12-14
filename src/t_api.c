@@ -104,6 +104,28 @@ test_profiles(void)
     }
 }
 
+/*
+ *   --live 조합 시험: --search 없이 쓰거나, -J와 같이 쓰면 IELIVE.
+ *   (make check는 터미널이 아니므로 --search와 같이 써도 IELIVE. 화면 동작은 손으로 확인)
+ */
+static void
+test_live(void)
+{
+    char *bad[][10] = {
+        {"iperf3", "-c", "127.0.0.1", "-u", "--live", NULL},
+        {"iperf3", "-c", "127.0.0.1", "-u", "--search", "--max-loss", "1", "--max-bitrate", "10M", "--live"},
+    };
+    int bad_argc[] = {5, 10};
+    for (int i = 0; i < 2; i++) {
+        struct iperf_test *test = iperf_new_test();
+        assert(test);
+        iperf_defaults(test);
+        optind = 0;
+        assert(iperf_parse_arguments(test, bad_argc[i], bad[i]) < 0 && i_errno == IELIVE);
+        iperf_free_test(test);
+    }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -131,6 +153,7 @@ main(int argc, char **argv)
 
     iperf_free_test(test);
     test_profiles();
+    test_live();
 
     if (ret != 0)
     {
