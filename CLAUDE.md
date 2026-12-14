@@ -2,7 +2,7 @@
 
 이 파일은 Claude Code가 이 저장소에서 작업할 때 먼저 읽는 **팀 공용** 프로젝트 안내서다 (git으로 공유, 수정은 PR로).
 개인 설정·메모는 각자 `CLAUDE.local.md`에 둔다 (`.gitignore` 대상, Claude Code가 이 파일 뒤에 이어서 읽음).
-작성: 2026-11-27, 갱신: 2026-12-14 (지연 기준을 프로브 RTT `--max-rtt`로 확정, 역할 분담·조합 규칙 반영), 기준 소스: esnet/iperf master 3.22+ (커밋 1983984, 2026-11-19).
+작성: 2026-11-27, 갱신: 2026-12-14 (`--max-rtt`·프로브 완료, `--profile` 이식 반영), 기준 소스: esnet/iperf master 3.22+ (커밋 1983984, 2026-11-19).
 줄 번호는 참고용이다. 버전에 따라 어긋나므로 항상 `grep -n`으로 실제 위치를 확인할 것.
 
 ---
@@ -37,7 +37,8 @@
 | `--search` | 탐색 모드 켜기 (명시적 스위치) | 없음 | **완료** |
 | `--max-loss #` | 합격 기준: 허용 손실률 (%) | 0~100, 소수 가능 | **완료** |
 | `--max-bitrate #[KMG]` | 탐색 범위: 시험할 최대 속도 (상한) | `-b`와 같은 형식 (`unit_atof_rate`) | **완료** |
-| `--max-rtt #` | 합격 기준: 허용 지연 RTT p95 (ms), 부하 중 별도 UDP 프로브로 측정 | 0보다 큰 수, 소수 가능 | 이후 (C단계) |
+| `--max-rtt #` | 합격 기준: 허용 지연 RTT p95 (ms), 부하 중 별도 UDP 프로브로 측정 | 0보다 크고 10000 이하, 소수 가능 | **완료** (C단계) |
+| `--profile NAME` | 사용 목적별 탐색 프리셋: `gaming`, `streaming`, `meeting` (방향·기준·상한 자동) | 이름 | **완료** (E단계) |
 - 상한은 `-b` 재사용이 아니라 **새 옵션**: `-b`("이 속도로 보내라")의 뜻을 바꾸지 않고, 기존 사용자에게 영향 없음
 - 이름 규칙: 소문자+하이픈, 속도는 iperf3 용어인 `bitrate`, 기준은 `max-` 접두어. iperf3 기존 긴 옵션과 겹치지 않음을 확인함
 - 손실률 실무 기준: 보통 0.1~1%. 10%는 실사용 기준으로는 느슨함(시연용)
@@ -56,6 +57,10 @@
 | `--search`와 `-b` 동시 사용 | 오류 (IESEARCHBITRATE 45) — `-b`의 뜻이 탐색과 충돌, 상한은 `--max-bitrate` |
 | `--search`와 `-R` 동시 사용 | 허용 (내려받기 방향 탐색, 손실은 수신 측인 클라이언트 값 사용) |
 | `--search`와 `--bidir` 동시 사용 | 오류 (IESEARCHBIDIR 47) — 양방향 판정 규칙이 없어서 막음. 규칙을 정하면 풀 수 있음 |
+| `--profile`인데 `--search` 없음, 모르는 이름, 두 번 사용 | 오류 (IEPROFILE 50) |
+| `--profile`과 `-R`·`--bidir`·`-n`·`-k`·`-F` 또는 `-t 0` | 오류 (IEPROFILEMODE 51) — 프리셋이 방향을 정함 (gaming → `-R`, meeting → `--bidir`). 시간 기준 시험만 |
+| `--profile`인데 `--max-loss`·`--max-rtt`·`--max-bitrate` 없음 | 허용 — 프리셋 값 사용 (상한 기본 100M). 직접 주면 직접 준 값이 우선 |
+| `--profile`인데 `-l` 없음 | UDP 페이로드 1200바이트 (`-l`을 주면 그 값). 일반 UDP 시험 기본값은 바꾸지 않음 |
 | 옵션 미사용 | 원래 iperf3와 완전히 동일 |
 
 ### 기능 2·3 (팀원·이후)
@@ -261,6 +266,23 @@ Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
 - 완료 기준: 큰 큐(`tc rate 50mbit`, limit 기본)에서 손실 0%여도 RTT 기준으로 50M 근처 선택 (지난 실험: 80M 손실 0%, 3초 지연)
   - 결과 (12/14, `--max-loss 1 --max-bitrate 100M --max-rtt 50 -l 1400`): 48.44M 선택, 50M은 RTT p95 286 ms. 상한 49.5M에서는 수신률 검사를 통과(0.980)한 과부하를 RTT p95 191 ms로 FAIL `(rtt)` → 47.95M
 
+### E. `--profile` 사용 목적별 탐색 — **완료 (2026-12-14, `feature/profile`)**
+- 원형: graphtest 브랜치(이주형, 커밋 8857d1b). db0b432(PR #7) 기준이라 이후 master(종료 기준·수신률 2%·`--max-rtt`·프로브)와 충돌이 커서 이준상이 master 위로 이식 (12/14)
+- 프리셋 (`src/iperf_search.c`의 `search_profiles[]`, 출처는 같은 곳 주석)
+
+  | 프리셋 | 방향 | 기준 |
+  |---|---|---|
+  | gaming | 다운로드 (`-R`) | 25 Mbit/s 이상, RTT p95 80 ms 미만 (GeForce NOW 1080p60) |
+  | streaming | 업로드 | 17 Mbit/s 이상 (YouTube Live H.264 1080p60) |
+  | meeting | 양방향 (`--bidir`) | 업 3.8·다운 3 Mbit/s 이상, RTT p95 150 ms·지터 40 ms·손실 2% 이하 (Zoom) |
+- 판정 추가: 양방향이면 다운로드 손실·수신률(2% 여유)·송신률(HOLD), 지터(두 방향 중 큰 값), 서비스 최소 처리량 FAIL `(upload)`/`(download)`. 최소 처리량 FAIL은 망 문제가 아니라 시험 부하가 낮은 것이므로 이분 탐색에서 합격처럼 위로 올라간다
+- 결과: 보고서 SUITABLE(합격 후보 있음) / INCONCLUSIVE(HOLD 있음 또는 상한 < 요구량) / UNSUITABLE. `-J`에 `profile`, `direction`, `status`, `recommendations`(이유별 근거·조치)
+- RTT는 graphtest의 `qos echo`(IPv4 5202 고정) 대신 내장 프로브(C단계) 사용
+- 옮기지 않은 것: 실시간 터미널 그래프(0.2초), `QOS_EVENTS`, 모든 UDP 시험 기본 1200바이트, `--search`의 `-l` 1200 제한, `qos-auto` 변경·`TERMINAL.md`·`terminal.sh`
+- 공통 변경: 시험이 재시도까지 실패하면 탐색 중지 대신 그 후보만 HOLD `(error)`, 재시도 대기 1·3·5초. 첫 시험부터 실패하면 기존처럼 오류. 루프백 `tc` 병목에서 양방향 100M 과부하면 제어 연결이 끊기는데(`--profile` 없는 원래 `--bidir`에서도 재현), 이때 탐색이 멈추던 문제
+- 검증 (루프백): 병목 없음 세 프리셋 SUITABLE. `tc rate 20mbit`에서 streaming 19.53M SUITABLE, gaming UNSUITABLE(다운로드 5.7M 부족), meeting 방향별 9.375M SUITABLE. `make check` 5/5(`t_api`에 프리셋 파싱 시험), ASan 0
+- 할 것: 실제 네트워크(맥북 ↔ EC2, UDP 5202 허용됨)에서 세 프리셋 확인
+
 ### D. 검증·정리
 - 조건별 결과 표(병목 20/50/100 Mbit × 큐 크게/작게), Doxygen 주석, PR(한국어)
 
@@ -334,11 +356,12 @@ Selected target 47.5 Mbit/s; median received 47.2 Mbit/s (loss <= 1%)
 - UDP 1번 기능 먼저, TCP 확장은 이후
 - 지연 기준은 프로브 RTT 방식, 옵션 `--max-rtt` (12/14). 12/12의 `--max-delay`(UDP 보낸 시각으로 큐 지연) 제안은 철회: 이후 `--profile gaming`·`--profile meeting`(사용 목적별 요구사항과 차이 출력)은 "핑 50 ms 이하" 같은 절대 RTT가 필요한데, 큐 지연 방식은 부하로 늘어난 지연만 앎. 프로브는 (부하 중 − 무부하)로 늘어난 지연도 구할 수 있어 하나로 둘 다 처리
 - 프로브는 `qos` 바깥 프로그램이 아니라 iperf3 안으로 이식 (12/14). 프로브 이식도 이준상 담당으로 변경(12/14, 팀원 동의). 역할은 C단계 참고
-- `--max-rtt`는 `--search` 필수, `--search` 안에서 `--max-rtt`는 생략 가능 (12/14). 이후 `--profile`도 `--search` 필수로 할 예정
+- `--max-rtt`는 `--search` 필수, `--search` 안에서 `--max-rtt`는 생략 가능 (12/14). `--profile`도 `--search` 필수 (12/14, 구현됨)
 - 프로브 접점(필드 3개 + getter), 포트(서버 포트 + 1), 응답 0이면 오류 `IERTTPROBE` (12/14, 이준상). 상세는 C단계
+- `--profile` (12/14, 이준상): graphtest의 프리셋을 master로 이식. 직접 준 `--max-loss`·`--max-rtt`·`--max-bitrate`가 프리셋보다 우선, 프리셋 RTT는 내장 프로브, 1200바이트는 `--profile`일 때만. 상세는 E단계
 
 ### 미정 (팀 결정 후 진행, 정해지면 이 파일을 PR로 갱신)
-- `--profile` 설계: 프로필별 기준값(출처 포함), `--profile`이 있으면 `--max-loss` 생략 허용 여부, `--max-loss`·`--max-rtt`를 같이 주면 어느 값이 우선인지
+- `--profile` 후속 (팀 결정): 실시간 터미널 그래프를 넣을지, `rtt_idle_p95`(부하 전 RTT) 측정해 보고서에 넣을지, 프리셋 추가 여부
 - 개선 단계의 상태 값 번호와 메시지 payload 형식
 - 2번 기능과 공유할 구조체 필드·옵션 이름 (충돌 방지 위해 함께 커밋 권장)
 
